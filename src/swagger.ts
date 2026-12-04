@@ -1,0 +1,433 @@
+import type { INestApplication } from "@nestjs/common";
+import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from "@nestjs/swagger";
+
+// Controllers take raw `unknown` bodies and validate in services, so request examples and query
+// parameters are added here by route instead of with DTO decorators.
+
+const ID = "00000000-0000-0000-0000-000000000000";
+
+const bodies: Record<string, unknown> = {
+  "POST /companies": {
+    legalName: "Sharma Medical Store",
+    address: "12 Station Road, Pune",
+    stateCode: "27",
+    stateName: "Maharashtra",
+    gstin: "27ABCDE1234F1Z0",
+    phone: "9800000000",
+    retailTaxMode: "inclusive",
+    wholesaleTaxMode: "exclusive",
+  },
+  "PATCH /companies/{companyId}": { phone: "9811111111", retailTaxMode: "inclusive" },
+  "POST /companies/{companyId}/units": { name: "strip of 10", code: "STRIP10", baseUnitId: ID, factor: 10 },
+  "PATCH /companies/{companyId}/units/{id}": { name: "strip", isActive: true },
+  "POST /companies/{companyId}/products": {
+    type: "physical",
+    name: "Paracetamol 500mg",
+    sku: "PARA-500",
+    unitId: ID,
+    hsn: "3004",
+    gstPercent: 12,
+    trackBatch: true,
+    trackExpiry: true,
+  },
+  "PATCH /companies/{companyId}/products/{id}": { name: "Paracetamol 500mg tablet", gstPercent: 12, isActive: true },
+  "POST /companies/{companyId}/customers": {
+    name: "Ravi Traders",
+    phone: "9822222222",
+    address: "4 MG Road, Pune",
+    stateCode: "27",
+    stateName: "Maharashtra",
+    gstin: "27AAAPL1234C1ZE",
+  },
+  "PATCH /companies/{companyId}/customers/{id}": { phone: "9833333333", isActive: true },
+  "POST /companies/{companyId}/suppliers": {
+    name: "Karnataka Pharma Distributors",
+    phone: "9844444444",
+    address: "Bengaluru",
+    stateCode: "29",
+    stateName: "Karnataka",
+    gstin: "29AABCK1234M1ZG",
+  },
+  "PATCH /companies/{companyId}/suppliers/{id}": { phone: "9855555555", isActive: true },
+  "POST /companies/{companyId}/staff": { name: "Asha Patil", phone: "9866666666" },
+  "PATCH /companies/{companyId}/staff/{id}": { isActive: false },
+  "POST /companies/{companyId}/opening-stocks": {
+    docDate: "2026-11-30",
+    note: "stock on go-live day",
+    lines: [{ productId: ID, unitId: ID, qty: 100, unitCost: 1.5, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
+  },
+  "PATCH /companies/{companyId}/opening-stocks/{id}": {
+    docDate: "2026-11-30",
+    lines: [{ productId: ID, unitId: ID, qty: 120, unitCost: 1.5, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
+  },
+  "POST /companies/{companyId}/purchase-bills": {
+    supplierId: ID,
+    docDate: "2026-11-30",
+    note: "supplier bill KPD/1182",
+    taxMode: "exclusive",
+    creditToApply: 0,
+    lines: [{ productId: ID, unitId: ID, qty: 10, rate: 100, discountAmount: 0, gstPercent: 12, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
+    payments: [{ mode: "bank", amount: 500 }],
+  },
+  "PATCH /companies/{companyId}/purchase-bills/{id}": { payments: [{ mode: "upi", amount: 1120 }] },
+  "POST /companies/{companyId}/payments": { purchaseBillId: ID, docDate: "2026-11-30", mode: "upi", amount: 620 },
+  "PATCH /companies/{companyId}/payments/{id}": { amount: 600 },
+  "POST /companies/{companyId}/debit-notes": {
+    purchaseBillId: ID,
+    docDate: "2026-11-30",
+    lines: [
+      { purchaseLineId: ID, qty: 2 },
+      { purchaseLineId: ID, qty: 0, amount: 50 },
+    ],
+  },
+  "PATCH /companies/{companyId}/debit-notes/{id}": { lines: [{ purchaseLineId: ID, qty: 1 }] },
+  "POST /companies/{companyId}/sale-invoices": {
+    customerId: ID,
+    staffId: ID,
+    docDate: "2026-11-30",
+    saleType: "retail",
+    creditToApply: 0,
+    lines: [
+      { productId: ID, unitId: ID, qty: 2, rate: 112, discountAmount: 0 },
+      { productId: ID, unitId: ID, qty: 1, rate: 30, lotId: ID },
+    ],
+    receipts: [{ mode: "cash", amount: 254 }],
+  },
+  "PATCH /companies/{companyId}/sale-invoices/{id}": { taxMode: "exclusive", receipts: [{ mode: "upi", amount: 100 }] },
+  "POST /companies/{companyId}/receipts": { saleInvoiceId: ID, docDate: "2026-11-30", mode: "cash", amount: 100 },
+  "PATCH /companies/{companyId}/receipts/{id}": { amount: 80 },
+  "POST /companies/{companyId}/credit-notes": {
+    saleInvoiceId: ID,
+    docDate: "2026-11-30",
+    lines: [
+      { saleLineId: ID, qty: 1 },
+      { saleLineId: ID, qty: 0, amount: 20 },
+    ],
+  },
+  "PATCH /companies/{companyId}/credit-notes/{id}": { lines: [{ saleLineId: ID, qty: 1 }] },
+};
+
+type Schema = Record<string, unknown>;
+
+const text = (description?: string): Schema => ({ type: "string", ...(description ? { description } : {}) });
+const id = (description: string): Schema => ({ type: "string", format: "uuid", description });
+const day = (description = "YYYY-MM-DD"): Schema => ({ type: "string", format: "date", description });
+const amount = (description: string): Schema => ({ type: "number", minimum: 0, description });
+const flag = (description: string): Schema => ({ type: "boolean", description });
+const choice = (values: unknown[], description?: string): Schema => ({ enum: values, ...(description ? { description } : {}) });
+const list = (items: Schema): Schema => ({ type: "array", items });
+const object = (properties: Record<string, Schema>, required: string[] = []): Schema => ({
+  type: "object",
+  additionalProperties: false,
+  ...(required.length ? { required } : {}),
+  properties,
+});
+const nullable = (schema: Schema): Schema => ({ ...schema, nullable: true });
+const partial = (schema: Schema, description: string, fixed: string[] = []): Schema => {
+  const { required: _required, properties, ...rest } = schema;
+  const editable = Object.fromEntries(Object.entries(properties as Record<string, Schema>).filter(([key]) => !fixed.includes(key)));
+  return { ...rest, properties: editable, description };
+};
+
+const gstin = text("15 characters: 2-digit state code, PAN, entity, Z, check character. The state code must match stateCode");
+const stateCode = text("2-digit GST state code, e.g. 27 Maharashtra, 29 Karnataka");
+const hsn = text("HSN for goods or SAC for services: 4, 6, or 8 digits");
+const gstPercent = choice([0, 5, 12, 18, 28], "GST slab");
+const taxMode = choice(["inclusive", "exclusive"], "inclusive: rate includes GST; exclusive: GST is added");
+const mode = choice(["cash", "upi", "bank"]);
+const qty = { type: "number", minimum: 0, exclusiveMinimum: true, description: "in the line unit, up to 3 decimals" };
+const docLock = "Draft only; a posted document cannot change.";
+
+const company = object(
+  {
+    legalName: text(),
+    address: text(),
+    stateCode,
+    stateName: text(),
+    gstin,
+    phone: text(),
+    retailTaxMode: { ...taxMode, default: "inclusive" },
+    wholesaleTaxMode: { ...taxMode, default: "exclusive" },
+  },
+  ["legalName", "stateCode", "stateName", "gstin"],
+);
+const unit = object(
+  {
+    name: text("unique in the shop"),
+    code: text("letters and digits, unique in the shop"),
+    baseUnitId: nullable(id("omit for a base unit; a derived unit points at a base unit, never at another derived unit")),
+    factor: { type: "number", minimum: 0, exclusiveMinimum: true, description: "base units in one of this unit, up to 3 decimals; 1 for a base unit" },
+    isActive: flag("patch only"),
+  },
+  ["name", "code"],
+);
+const product = object(
+  {
+    type: choice(["physical", "service"]),
+    name: text(),
+    sku: text("unique in the shop"),
+    unitId: id("a base unit of this shop"),
+    hsn,
+    gstPercent,
+    trackBatch: { ...flag("physical only; cannot be turned on once the product is on a document"), default: false },
+    trackExpiry: { ...flag("physical only; cannot be turned on once the product is on a document"), default: false },
+    isActive: flag("patch only"),
+  },
+  ["type", "name", "sku", "unitId", "hsn", "gstPercent"],
+);
+const party = object(
+  {
+    name: text(),
+    phone: text(),
+    address: text(),
+    stateCode: nullable(stateCode),
+    stateName: nullable(text()),
+    gstin: nullable(gstin),
+    isActive: flag("patch only. The Cash customer stays active and cannot have a GSTIN or state"),
+  },
+  ["name"],
+);
+const staff = object(
+  {
+    name: text("unique among active staff of the shop"),
+    phone: text(),
+    isActive: { ...flag("Inactive staff stay on posted invoices but cannot be picked"), default: true },
+  },
+  ["name"],
+);
+const openingLine = object(
+  {
+    productId: id("physical product"),
+    unitId: id("the product base unit or a unit derived from it"),
+    qty,
+    unitCost: amount("cost per line unit"),
+    hsn: { ...hsn, description: "defaults to the product HSN" },
+    gstPercent: { ...gstPercent, description: "defaults to the product GST" },
+    batchNo: text("required when the product tracks batches"),
+    expiryDate: day("required when the product tracks expiry"),
+  },
+  ["productId", "unitId", "qty", "unitCost"],
+);
+const openingStock = object({ docDate: day(), note: text(), lines: list(openingLine) }, ["docDate"]);
+const money = object({ mode, amount: amount("rupees"), docDate: day("defaults to the document date"), note: text() }, ["mode", "amount"]);
+const purchaseLine = object(
+  {
+    productId: id("physical product"),
+    unitId: id("the product base unit or a unit derived from it"),
+    qty,
+    rate: amount("per line unit; 0 for a free item"),
+    discountAmount: amount("line discount in rupees, at most qty * rate"),
+    hsn: { ...hsn, description: "defaults to the product HSN" },
+    gstPercent: { ...gstPercent, description: "defaults to the product GST" },
+    batchNo: text("required when the product tracks batches"),
+    expiryDate: day("required when the product tracks expiry"),
+  },
+  ["productId", "unitId", "qty", "rate"],
+);
+const purchaseBill = object(
+  {
+    supplierId: id("active supplier"),
+    docDate: day(),
+    taxMode: { ...taxMode, default: "exclusive" },
+    note: text(),
+    creditToApply: amount("supplier credit from debit notes to use on this bill"),
+    lines: list(purchaseLine),
+    payments: list(money),
+  },
+  ["supplierId", "docDate"],
+);
+const payment = object({ purchaseBillId: id("posted purchase bill"), docDate: day(), mode, amount: amount("at most the bill due"), note: text() }, [
+  "purchaseBillId",
+  "docDate",
+  "mode",
+  "amount",
+]);
+const noteLine = (sourceLine: string, source: string) =>
+  object(
+    {
+      [sourceLine]: id(`a line of the ${source}; each line once per note`),
+      qty: { type: "number", minimum: 0, description: "goods returned in the line unit; 0 for a price cut" },
+      amount: amount("price cut in rupees; required when qty is 0"),
+    },
+    [sourceLine, "qty"],
+  );
+const debitNote = object({ purchaseBillId: id("posted purchase bill"), docDate: day(), note: text(), lines: list(noteLine("purchaseLineId", "purchase bill")) }, [
+  "purchaseBillId",
+  "docDate",
+]);
+const saleLine = object(
+  {
+    productId: id("active product"),
+    unitId: id("the product base unit or a unit derived from it"),
+    qty,
+    rate: amount("per line unit; 0 for a free item"),
+    discountAmount: amount("line discount in rupees, at most qty * rate; split across lots"),
+    gstPercent: { ...gstPercent, description: "defaults to the lot GST for goods or the product GST for a service" },
+    lotId: id("required for batch-tracked products; otherwise stock is taken from the nearest unexpired expiry"),
+  },
+  ["productId", "unitId", "qty", "rate"],
+);
+const saleInvoice = object(
+  {
+    customerId: id("active customer; the Cash customer must be paid in full"),
+    staffId: nullable(id("optional active staff member; null clears it. Fixed once the invoice is posted")),
+    docDate: day(),
+    saleType: { ...choice(["retail", "wholesale"]), default: "retail" },
+    taxMode: { ...taxMode, description: "defaults to the shop setting for the sale type" },
+    note: text(),
+    creditToApply: amount("customer credit from credit notes; for the Cash customer only same-day credit"),
+    lines: list(saleLine),
+    receipts: list(money),
+  },
+  ["customerId", "docDate"],
+);
+const receipt = object({ saleInvoiceId: id("posted sale invoice"), docDate: day(), mode, amount: amount("at most the invoice due"), note: text() }, [
+  "saleInvoiceId",
+  "docDate",
+  "mode",
+  "amount",
+]);
+const creditNote = object({ saleInvoiceId: id("posted sale invoice"), docDate: day(), note: text(), lines: list(noteLine("saleLineId", "sale invoice")) }, [
+  "saleInvoiceId",
+  "docDate",
+]);
+
+const schemas: Record<string, Schema> = {
+  "POST /companies": company,
+  "PATCH /companies/{companyId}": partial(company, "Send only the fields to change. gstin and stateCode must still match after the change."),
+  "POST /companies/{companyId}/units": unit,
+  "PATCH /companies/{companyId}/units/{id}": partial(unit, "Send only the fields to change. baseUnitId and factor cannot change.", ["baseUnitId", "factor"]),
+  "POST /companies/{companyId}/products": product,
+  "PATCH /companies/{companyId}/products/{id}": partial(product, "Send only the fields to change."),
+  "POST /companies/{companyId}/customers": party,
+  "PATCH /companies/{companyId}/customers/{id}": partial(party, "Send only the fields to change. gstin and stateCode must still match after the change."),
+  "POST /companies/{companyId}/suppliers": party,
+  "PATCH /companies/{companyId}/suppliers/{id}": partial(party, "Send only the fields to change. gstin and stateCode must still match after the change."),
+  "POST /companies/{companyId}/staff": staff,
+  "PATCH /companies/{companyId}/staff/{id}": partial(staff, "Send only the fields to change."),
+  "POST /companies/{companyId}/opening-stocks": openingStock,
+  "PATCH /companies/{companyId}/opening-stocks/{id}": partial(openingStock, `${docLock} lines replaces all lines.`),
+  "POST /companies/{companyId}/purchase-bills": purchaseBill,
+  "PATCH /companies/{companyId}/purchase-bills/{id}": partial(purchaseBill, `${docLock} lines and payments each replace the whole list.`),
+  "POST /companies/{companyId}/payments": payment,
+  "PATCH /companies/{companyId}/payments/{id}": partial(payment, docLock, ["purchaseBillId"]),
+  "POST /companies/{companyId}/debit-notes": debitNote,
+  "PATCH /companies/{companyId}/debit-notes/{id}": partial(debitNote, `${docLock} lines replaces all lines.`, ["purchaseBillId"]),
+  "POST /companies/{companyId}/sale-invoices": saleInvoice,
+  "PATCH /companies/{companyId}/sale-invoices/{id}": partial(saleInvoice, `${docLock} lines and receipts each replace the whole list.`),
+  "POST /companies/{companyId}/receipts": receipt,
+  "PATCH /companies/{companyId}/receipts/{id}": partial(receipt, docLock, ["saleInvoiceId"]),
+  "POST /companies/{companyId}/credit-notes": creditNote,
+  "PATCH /companies/{companyId}/credit-notes/{id}": partial(creditNote, `${docLock} lines replaces all lines.`, ["saleInvoiceId"]),
+};
+
+type Query = { name: string; description: string; type?: "string" | "integer" | "boolean" };
+
+const paging: Query[] = [
+  { name: "limit", description: "1 to 100", type: "integer" },
+  { name: "offset", description: "rows to skip", type: "integer" },
+];
+const search: Query = { name: "search", description: "text search" };
+const status: Query = { name: "status", description: "draft or posted" };
+
+const queries: Record<string, Query[]> = {
+  "/companies/{companyId}/units": [
+    { name: "baseUnitId", description: "a base unit id; returns that unit and the units derived from it" },
+    { name: "isActive", description: "true or false", type: "boolean" },
+  ],
+  "/companies/{companyId}/products": [
+    search,
+    { name: "type", description: "physical or service" },
+    { name: "isActive", description: "true or false", type: "boolean" },
+    { name: "trackBatch", description: "true or false", type: "boolean" },
+    { name: "trackExpiry", description: "true or false", type: "boolean" },
+    ...paging,
+  ],
+  "/companies/{companyId}/customers": [search, { name: "isCash", description: "true for the walk-in Cash customer", type: "boolean" }, { name: "isActive", description: "true or false", type: "boolean" }, ...paging],
+  "/companies/{companyId}/suppliers": [search, { name: "isActive", description: "true or false", type: "boolean" }, ...paging],
+  "/companies/{companyId}/opening-stocks": [status, ...paging],
+  "/companies/{companyId}/purchase-bills": [status, { name: "supplierId", description: "supplier id" }, ...paging],
+  "/companies/{companyId}/payments": [status, { name: "purchaseBillId", description: "purchase bill id" }, ...paging],
+  "/companies/{companyId}/debit-notes": [status, { name: "purchaseBillId", description: "purchase bill id" }, ...paging],
+  "/companies/{companyId}/staff": [search, { name: "isActive", description: "true or false", type: "boolean" }, ...paging],
+  "/companies/{companyId}/sale-invoices": [status, { name: "customerId", description: "customer id" }, { name: "staffId", description: "staff id" }, ...paging],
+  "/companies/{companyId}/receipts": [status, { name: "saleInvoiceId", description: "sale invoice id" }, ...paging],
+  "/companies/{companyId}/credit-notes": [status, { name: "saleInvoiceId", description: "sale invoice id" }, ...paging],
+  "/companies/{companyId}/stock": [search, ...paging],
+  "/companies/{companyId}/stock/lots": [
+    { name: "productId", description: "product id" },
+    { name: "sellableOn", description: "YYYY-MM-DD; only lots with stock that have not expired on that date" },
+    ...paging,
+  ],
+  "/companies/{companyId}/customer-balances": [search, { name: "nonZero", description: "true to hide settled parties", type: "boolean" }, ...paging],
+  "/companies/{companyId}/supplier-balances": [search, { name: "nonZero", description: "true to hide settled parties", type: "boolean" }, ...paging],
+};
+
+export function setupSwagger(app: INestApplication, basePath: string, accessCookie: string): void {
+  const prefix = `/${basePath}/api`;
+  const config = new DocumentBuilder()
+    .setTitle("mRetail API")
+    .setDescription(
+      [
+        "Log in through the Auth UI, copy the value of the `" + accessCookie + "` cookie from the browser,",
+        "then press **Authorize** and paste it. Try-it-out stores it as a cookie on this origin.",
+        "Most routes are under a shop: create one with `POST /companies` and use its id as `companyId`.",
+        "Every save is a draft; `POST .../{id}/post` posts it and assigns the document number.",
+      ].join(" "),
+    )
+    .addCookieAuth(accessCookie, { type: "apiKey", in: "cookie", name: accessCookie }, "session")
+    .build();
+  const document = SwaggerModule.createDocument(app, config);
+  describe(document, prefix);
+
+  SwaggerModule.setup(`${prefix}/docs`, app, document, {
+    customSiteTitle: "mRetail API",
+    swaggerOptions: {
+      persistAuthorization: true,
+      requestInterceptor: cookieInterceptor(accessCookie),
+    },
+  });
+}
+
+function describe(document: OpenAPIObject, prefix: string): void {
+  for (const [path, item] of Object.entries(document.paths)) {
+    const route = path.startsWith(prefix) ? path.slice(prefix.length) : path;
+    for (const method of ["get", "post", "patch", "delete"] as const) {
+      const operation = item[method];
+      if (!operation) continue;
+      operation.tags = [tagOf(route)];
+      operation.parameters = (operation.parameters ?? []).filter((parameter) => !("in" in parameter) || parameter.in === "path");
+      for (const query of method === "get" ? (queries[route] ?? []) : []) {
+        operation.parameters.push({ name: query.name, in: "query", required: false, description: query.description, schema: { type: query.type ?? "string" } });
+      }
+      if (route === "/health") {
+        operation.security = [];
+      } else {
+        operation.security = [{ session: [] }];
+      }
+      const key = `${method.toUpperCase()} ${route}`;
+      const example = bodies[key];
+      if (example !== undefined) {
+        operation.requestBody = { required: true, content: { "application/json": { schema: schemas[key] ?? { type: "object" }, example } } };
+      } else if (method === "post") {
+        delete operation.requestBody;
+      }
+    }
+  }
+}
+
+function tagOf(route: string): string {
+  const parts = route.split("/").filter(Boolean);
+  if (parts[0] === "companies" && parts.length >= 3) return parts[2];
+  if (parts[0] === "companies") return "companies";
+  return "session";
+}
+
+function cookieInterceptor(accessCookie: string): (request: unknown) => unknown {
+  return new Function(
+    "request",
+    `const value = window.ui && window.ui.getState().getIn(["auth", "authorized", "session", "value"]);
+    if (value) document.cookie = ${JSON.stringify(accessCookie)} + "=" + value + "; path=/; SameSite=Lax";
+    return request;`,
+  ) as (request: unknown) => unknown;
+}

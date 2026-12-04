@@ -1,0 +1,751 @@
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import type { PoolClient } from "pg";
+import { knownFields } from "../common/body";
+import { hsnValue } from "../common/gst";
+import { isUuid, MembershipService } from "../company/membership.service";
+import { Database } from "../db/database";
+
+type LineInput = {
+  productId: string;
+  unitId: string;
+  qty: number;
+  rate: number;
+  discountAmount: number;
+  hsn: string | null;
+  gstPercent: number | null;
+  batchNo: string | null;
+  expiryDate: string | null;
+};
+
+type PaymentInput = {
+  docDate: string | null;
+  mode: "cash" | "upi" | "bank";
+  amount: number;
+  note: string;
+};
+
+export type PurchaseLine = {
+  id: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  batchNo: string | null;
+  expiryDate: string | null;
+  unitId: string;
+  unitName: string;
+  factor: number;
+  qty: number;
+  baseQty: number;
+  rate: number;
+  discountAmount: number;
+  hsn: string;
+  gstPercent: number;
+  taxableValue: number;
+  cgstAmount: number;
+  sgstAmount: number;
+  igstAmount: number;
+  lineTotal: number;
+  sortOrder: number;
+};
+
+export type BillPayment = {
+  id: string;
+  status: "draft" | "posted";
+  docNo: string | null;
+  docDate: string;
+  mode: "cash" | "upi" | "bank";
+  amount: number;
+  note: string;
+};
+
+export type PurchaseLot = {
+  id: string;
+  productId: string;
+  purchaseLineId: string;
+  batchNo: string | null;
+  expiryDate: string | null;
+  qtyOnHand: number;
+  unitCost: number;
+  hsn: string;
+  gstPercent: number;
+};
+
+export type PurchaseBill = {
+  id: string;
+  supplierId: string;
+  supplierName: string;
+  status: "draft" | "posted";
+  docNo: string | null;
+  docDate: string;
+  fy: string | null;
+  taxMode: "inclusive" | "exclusive";
+  supplyType: "intra" | "inter" | null;
+  note: string;
+  creditToApply: number;
+  taxableTotal: number;
+  cgstTotal: number;
+  sgstTotal: number;
+  igstTotal: number;
+  roundOff: number;
+  grandTotal: number;
+  lines: PurchaseLine[];
+  payments: BillPayment[];
+  lots: PurchaseLot[];
+};
+
+@Injectable()
+export class PurchaseBillService {
+  constructor(
+    private readonly database: Database,
+    private readonly membership: MembershipService,
+  ) {}
+
+  async list(userId: string, companyId: string, query: unknown) {
+    await this.membership.requireMember(userId, companyId);
+    const input = record(query);
+    const limit = pageSize(input.limit);
+    const offset = pageOffset(input.offset);
+    const values: unknown[] = [companyId];
+    const where = ["b.company_id = $1"];
+    if (input.status !== undefined && input.status !== "") {
+      if (input.status !== "draft" && input.status !== "posted") {
+        throw new BadRequestException("status must be draft or posted");
+      }
+      values.push(input.status);
+      where.push(`b.status = $${values.length}`);
+    }
+    const filter = where.join(" AND ");
+    const count = await this.database.pool.query<{ total: string }>(
+      `SELECT count(*)::text AS total FROM purchase_bills b WHERE ${filter}`,
+      values,
+    );
+    values.push(limit, offset);
+    const result = await this.database.pool.query(
+      `SELECT b.id, b.status, b.doc_no, b.doc_date, b.grand_total, b.supplier_id, s.name AS supplier_name
+       FROM purchase_bills b
+       JOIN suppliers s ON s.id = b.supplier_id
+       WHERE ${filter}
+       ORDER BY b.doc_date DESC, b.created_at DESC
+       LIMIT $${values.length - 1} OFFSET $${values.length}`,
+      values,
+    );
+    return {
+      items: result.rows.map((row) => ({
+        id: row.id as string,
+        status: row.status as "draft" | "posted",
+        docNo: row.doc_no as string | null,
+        docDate: day(row.doc_date),
+        grandTotal: Number(row.grand_total),
+        supplierId: row.supplier_id as string,
+        supplierName: row.supplier_name as string,
+      })),
+      total: Number(count.rows[0].total),
+      limit,
+      offset,
+    };
+  }
+
+  async get(userId: string, companyId: string, id: string): Promise<PurchaseBill> {
+    await this.membership.requireMember(userId, companyId);
+    return this.hydrate(companyId, id);
+  }
+
+  async create(userId: string, companyId: string, body: unknown): Promise<PurchaseBill> {
+    await this.membership.requireOwner(userId, companyId);
+    const input = knownFields(objectBody(body), ["supplierId", "docDate", "taxMode", "note", "creditToApply", "lines", "payments"]);
+    const supplierId = uuidField(input.supplierId, "supplierId");
+    const docDate = isoDate(input.docDate, "docDate");
+    const taxMode = "taxMode" in input ? taxModeOf(input.taxMode) : "exclusive";
+    const note = "note" in input ? text(input.note, "note") : "";
+    const creditToApply = "creditToApply" in input ? money(input.creditToApply, "creditToApply", true) : 0;
+    const lines = "lines" in input ? lineInputs(input.lines) : [];
+    const payments = "payments" in input ? paymentInputs(input.payments) : [];
+    const client = await this.database.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await assertSupplier(client, companyId, supplierId);
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO purchase_bills (company_id, supplier_id, doc_date, tax_mode, note, credit_to_apply, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [companyId, supplierId, docDate, taxMode, note, creditToApply, userId],
+      );
+      await insertLines(client, companyId, inserted.rows[0].id, lines);
+      await insertPayments(client, companyId, inserted.rows[0].id, userId, docDate, payments);
+      await recalculate(client, inserted.rows[0].id);
+      await client.query("COMMIT");
+      return this.hydrate(companyId, inserted.rows[0].id);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw mapError(error);
+    } finally {
+      client.release();
+    }
+  }
+
+  async update(userId: string, companyId: string, id: string, body: unknown): Promise<PurchaseBill> {
+    await this.membership.requireOwner(userId, companyId);
+    const input = knownFields(objectBody(body), ["supplierId", "docDate", "taxMode", "note", "creditToApply", "lines", "payments"]);
+    const client = await this.database.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const header = await lockDraft(client, companyId, id);
+      if ("supplierId" in input) {
+        const supplierId = uuidField(input.supplierId, "supplierId");
+        await assertSupplier(client, companyId, supplierId);
+        await client.query("UPDATE purchase_bills SET supplier_id = $2 WHERE id = $1", [id, supplierId]);
+      }
+      if ("docDate" in input) {
+        await client.query("UPDATE purchase_bills SET doc_date = $2 WHERE id = $1", [id, isoDate(input.docDate, "docDate")]);
+      }
+      if ("taxMode" in input) {
+        await client.query("UPDATE purchase_bills SET tax_mode = $2 WHERE id = $1", [id, taxModeOf(input.taxMode)]);
+      }
+      if ("note" in input) {
+        await client.query("UPDATE purchase_bills SET note = $2 WHERE id = $1", [id, text(input.note, "note")]);
+      }
+      if ("creditToApply" in input) {
+        await client.query("UPDATE purchase_bills SET credit_to_apply = $2 WHERE id = $1", [id, money(input.creditToApply, "creditToApply", true)]);
+      }
+      if ("lines" in input) {
+        await client.query("DELETE FROM purchase_lines WHERE purchase_bill_id = $1", [id]);
+        await insertLines(client, companyId, id, lineInputs(input.lines));
+      }
+      if ("payments" in input) {
+        await client.query("DELETE FROM payments WHERE purchase_bill_id = $1 AND status = 'draft'", [id]);
+        const bill = await client.query<{ doc_date: Date | string }>("SELECT doc_date FROM purchase_bills WHERE id = $1", [id]);
+        await insertPayments(client, companyId, id, userId, day(bill.rows[0].doc_date), paymentInputs(input.payments));
+      }
+      const touched = ["supplierId", "docDate", "taxMode", "note", "creditToApply", "lines", "payments"].some((key) => key in input);
+      if (!touched) throw new BadRequestException("No fields to update");
+      await recalculate(client, id);
+      await client.query("UPDATE purchase_bills SET updated_at = now() WHERE id = $1", [id]);
+      await client.query("COMMIT");
+      return this.hydrate(companyId, header.id);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw mapError(error);
+    } finally {
+      client.release();
+    }
+  }
+
+  async remove(userId: string, companyId: string, id: string): Promise<{ id: string }> {
+    await this.membership.requireOwner(userId, companyId);
+    const client = await this.database.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await lockDraft(client, companyId, id);
+      await client.query("DELETE FROM purchase_bills WHERE id = $1", [id]);
+      await client.query("COMMIT");
+      return { id };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw mapError(error);
+    } finally {
+      client.release();
+    }
+  }
+
+  async post(userId: string, companyId: string, id: string): Promise<PurchaseBill> {
+    await this.membership.requireOwner(userId, companyId);
+    const client = await this.database.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const header = await lockDraft(client, companyId, id);
+      const lines = await client.query<{ batch_no: string | null; expiry_date: Date | string | null; type: string; track_batch: boolean; track_expiry: boolean; is_active: boolean }>(
+        `SELECT l.batch_no, l.expiry_date, p.type, p.track_batch, p.track_expiry, p.is_active
+         FROM purchase_lines l JOIN products p ON p.id = l.product_id
+         WHERE l.purchase_bill_id = $1`,
+        [id],
+      );
+      if (lines.rows.length === 0) throw new BadRequestException("Purchase bill needs a line");
+      for (const line of lines.rows) {
+        if (line.type !== "physical" || !line.is_active) {
+          throw new BadRequestException("purchase lines must be active physical products");
+        }
+        if (line.track_batch && !line.batch_no) throw new BadRequestException("batch number is required");
+        if (line.track_expiry && !line.expiry_date) throw new BadRequestException("expiry date is required");
+      }
+      await assertSupplier(client, companyId, header.supplier_id);
+      await recalculate(client, id);
+      const due = await client.query<{ over: boolean; credit: string; supplier_id: string }>(
+        `SELECT
+           (credit_to_apply + COALESCE((SELECT SUM(amount) FROM payments WHERE purchase_bill_id = b.id), 0)) > grand_total AS over,
+           credit_to_apply::text AS credit, supplier_id
+         FROM purchase_bills b WHERE id = $1`,
+        [id],
+      );
+      if (due.rows[0].over) throw new BadRequestException("payment exceeds the bill due");
+      await client.query(
+        `INSERT INTO stock_lots (
+           company_id, product_id, purchase_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, hsn, gst_percent
+         )
+         SELECT $2, product_id, id, batch_no, expiry_date, base_qty,
+           CASE WHEN base_qty = 0 THEN 0 ELSE round(taxable_value / base_qty, 2) END,
+           hsn, gst_percent
+         FROM purchase_lines WHERE purchase_bill_id = $1`,
+        [id, companyId],
+      );
+      const payments = await client.query<{ id: string; doc_date: Date | string }>(
+        `SELECT id, doc_date FROM payments WHERE purchase_bill_id = $1 AND status = 'draft' ORDER BY created_at, id`,
+        [id],
+      );
+      const byYear = new Map<string, string[]>();
+      for (const payment of payments.rows) {
+        const fy = financialYear(day(payment.doc_date));
+        byYear.set(fy, [...(byYear.get(fy) ?? []), payment.id]);
+      }
+      for (const [fy, ids] of byYear) {
+        const numbers = await takeNumbers(client, companyId, "payment", "PAY", fy, ids.length);
+        for (const [index, paymentId] of ids.entries()) {
+          await client.query(
+            `UPDATE payments
+             SET status = 'posted', doc_no = $2, fy = $3, posted_by = $4, posted_at = now()
+             WHERE id = $1`,
+            [paymentId, numbers[index], fy, userId],
+          );
+        }
+      }
+      if (Number(due.rows[0].credit) > 0) {
+        await client.query(
+          `SELECT id FROM purchase_bills
+           WHERE company_id = $1 AND supplier_id = $2 AND status = 'posted'
+           ORDER BY id
+           FOR UPDATE`,
+          [companyId, due.rows[0].supplier_id],
+        );
+        const available = await unappliedCredit(client, companyId, due.rows[0].supplier_id);
+        if (Number(due.rows[0].credit) > available) {
+          throw new BadRequestException("supplier credit is not available");
+        }
+        await client.query(
+          "INSERT INTO purchase_credit_applications (purchase_bill_id, amount) VALUES ($1, $2)",
+          [id, due.rows[0].credit],
+        );
+      }
+      const billFy = financialYear(day(header.doc_date));
+      const [docNo] = await takeNumbers(client, companyId, "purchase_bill", "PB", billFy, 1);
+      await client.query(
+        `UPDATE purchase_bills b
+         SET status = 'posted', doc_no = $2, fy = $3,
+           supply_type = CASE
+             WHEN sup.state_code IS NULL OR trim(sup.state_code) = trim(co.state_code) THEN 'intra'
+             ELSE 'inter'
+           END,
+           supplier_name = sup.name, supplier_gstin = sup.gstin, supplier_address = sup.address,
+           supplier_state_code = sup.state_code, supplier_state_name = sup.state_name,
+           company_legal_name = co.legal_name, company_address = co.address,
+           company_state_code = co.state_code, company_gstin = co.gstin,
+           posted_by = $4, posted_at = now(), updated_at = now()
+         FROM suppliers sup, company co
+         WHERE b.id = $1 AND sup.id = b.supplier_id AND co.id = b.company_id`,
+        [id, docNo, billFy, userId],
+      );
+      await client.query("COMMIT");
+      return this.hydrate(companyId, id);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw mapError(error);
+    } finally {
+      client.release();
+    }
+  }
+
+  private async hydrate(companyId: string, id: string): Promise<PurchaseBill> {
+    if (!isUuid(id)) throw new BadRequestException("Invalid purchase bill id");
+    const header = await this.database.pool.query(
+      `SELECT b.*, s.name AS live_supplier_name
+       FROM purchase_bills b JOIN suppliers s ON s.id = b.supplier_id
+       WHERE b.id = $1 AND b.company_id = $2`,
+      [id, companyId],
+    );
+    if (!header.rows[0]) throw new NotFoundException("Purchase bill not found");
+    const row = header.rows[0];
+    const lines = await this.database.pool.query(
+      `SELECT * FROM purchase_lines WHERE purchase_bill_id = $1 ORDER BY sort_order, id`,
+      [id],
+    );
+    const payments = await this.database.pool.query(
+      `SELECT * FROM payments WHERE purchase_bill_id = $1 ORDER BY created_at, id`,
+      [id],
+    );
+    const lots =
+      row.status === "posted" && lines.rows.length > 0
+        ? await this.database.pool.query(
+            `SELECT * FROM stock_lots WHERE purchase_line_id = ANY($1::uuid[]) ORDER BY created_at, id`,
+            [lines.rows.map((line) => line.id as string)],
+          )
+        : { rows: [] };
+    return {
+      id: row.id,
+      supplierId: row.supplier_id,
+      supplierName: row.supplier_name ?? row.live_supplier_name,
+      status: row.status,
+      docNo: row.doc_no,
+      docDate: day(row.doc_date),
+      fy: row.fy,
+      taxMode: row.tax_mode,
+      supplyType: row.supply_type,
+      note: row.note,
+      creditToApply: Number(row.credit_to_apply),
+      taxableTotal: Number(row.taxable_total),
+      cgstTotal: Number(row.cgst_total),
+      sgstTotal: Number(row.sgst_total),
+      igstTotal: Number(row.igst_total),
+      roundOff: Number(row.round_off),
+      grandTotal: Number(row.grand_total),
+      lines: lines.rows.map(toLine),
+      payments: payments.rows.map(toPayment),
+      lots: lots.rows.map(toLot),
+    };
+  }
+}
+
+async function recalculate(client: PoolClient, billId: string): Promise<void> {
+  await client.query(
+    `WITH ctx AS (
+       SELECT b.tax_mode,
+         CASE WHEN s.state_code IS NULL OR trim(s.state_code) = trim(c.state_code) THEN true ELSE false END AS intra
+       FROM purchase_bills b
+       JOIN suppliers s ON s.id = b.supplier_id
+       JOIN company c ON c.id = b.company_id
+       WHERE b.id = $1
+     ),
+     gross AS (
+       SELECT l.id, l.gst_percent, round(l.qty * l.rate - l.discount_amount, 2) AS gross, ctx.tax_mode, ctx.intra
+       FROM purchase_lines l CROSS JOIN ctx
+       WHERE l.purchase_bill_id = $1
+     ),
+     taxed AS (
+       SELECT id, intra,
+         CASE WHEN tax_mode = 'exclusive' THEN gross ELSE round(gross / (1 + gst_percent / 100), 2) END AS taxable,
+         CASE WHEN tax_mode = 'exclusive' THEN round(gross * gst_percent / 100, 2)
+              ELSE gross - round(gross / (1 + gst_percent / 100), 2) END AS tax
+       FROM gross
+     )
+     UPDATE purchase_lines l
+     SET taxable_value = t.taxable,
+       cgst_amount = CASE WHEN t.intra THEN round(t.tax / 2, 2) ELSE 0 END,
+       sgst_amount = CASE WHEN t.intra THEN t.tax - round(t.tax / 2, 2) ELSE 0 END,
+       igst_amount = CASE WHEN t.intra THEN 0 ELSE t.tax END,
+       line_total = t.taxable + t.tax
+     FROM taxed t
+     WHERE l.id = t.id`,
+    [billId],
+  );
+  await client.query(
+    `UPDATE purchase_bills b
+     SET taxable_total = t.taxable,
+       cgst_total = t.cgst,
+       sgst_total = t.sgst,
+       igst_total = t.igst,
+       round_off = round(t.line_total, 0) - t.line_total,
+       grand_total = round(t.line_total, 0)
+     FROM (
+       SELECT COALESCE(SUM(taxable_value), 0) AS taxable,
+         COALESCE(SUM(cgst_amount), 0) AS cgst,
+         COALESCE(SUM(sgst_amount), 0) AS sgst,
+         COALESCE(SUM(igst_amount), 0) AS igst,
+         COALESCE(SUM(line_total), 0) AS line_total
+       FROM purchase_lines WHERE purchase_bill_id = $1
+     ) t
+     WHERE b.id = $1`,
+    [billId],
+  );
+}
+
+async function unappliedCredit(client: PoolClient, companyId: string, supplierId: string): Promise<number> {
+  const result = await client.query<{ available: string }>(
+    `SELECT (
+       COALESCE((
+         SELECT SUM(GREATEST(0,
+           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.purchase_bill_id = b.id AND p.status = 'posted'), 0)
+           + COALESCE((SELECT SUM(grand_total) FROM debit_notes d WHERE d.purchase_bill_id = b.id AND d.status = 'posted'), 0)
+           + COALESCE((SELECT SUM(amount) FROM purchase_credit_applications own WHERE own.purchase_bill_id = b.id), 0)
+           - b.grand_total
+         ))
+         FROM purchase_bills b
+         WHERE b.company_id = $1 AND b.supplier_id = $2 AND b.status = 'posted'
+       ), 0)
+       - COALESCE((
+         SELECT SUM(a.amount)
+         FROM purchase_credit_applications a
+         JOIN purchase_bills b ON b.id = a.purchase_bill_id
+         WHERE b.company_id = $1 AND b.supplier_id = $2
+       ), 0)
+     )::text AS available`,
+    [companyId, supplierId],
+  );
+  return Number(result.rows[0].available);
+}
+
+async function takeNumbers(client: PoolClient, companyId: string, docType: string, prefix: string, fy: string, count: number): Promise<string[]> {
+  await client.query(
+    `INSERT INTO document_series (company_id, doc_type, fy, prefix)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (company_id, doc_type, fy) DO NOTHING`,
+    [companyId, docType, fy, prefix],
+  );
+  const series = await client.query<{ next_number: number }>(
+    `SELECT next_number FROM document_series
+     WHERE company_id = $1 AND doc_type = $2 AND fy = $3
+     FOR UPDATE`,
+    [companyId, docType, fy],
+  );
+  await client.query(
+    `UPDATE document_series SET next_number = next_number + $4
+     WHERE company_id = $1 AND doc_type = $2 AND fy = $3`,
+    [companyId, docType, fy, count],
+  );
+  return Array.from({ length: count }, (_, index) => `${prefix}/${fy}/${String(series.rows[0].next_number + index).padStart(4, "0")}`);
+}
+
+async function assertSupplier(client: PoolClient, companyId: string, supplierId: string): Promise<void> {
+  const result = await client.query<{ is_active: boolean }>(
+    "SELECT is_active FROM suppliers WHERE id = $1 AND company_id = $2",
+    [supplierId, companyId],
+  );
+  if (!result.rows[0] || !result.rows[0].is_active) {
+    throw new BadRequestException("supplier must be an active supplier of this shop");
+  }
+}
+
+async function insertLines(client: PoolClient, companyId: string, billId: string, lines: LineInput[]): Promise<void> {
+  for (const [index, line] of lines.entries()) {
+    const inserted = await client.query<{ track_batch: boolean; track_expiry: boolean }>(
+      `WITH inserted AS (
+         INSERT INTO purchase_lines (
+           purchase_bill_id, product_id, batch_no, expiry_date, unit_id, unit_name, factor,
+           qty, base_qty, rate, discount_amount, hsn, gst_percent, product_name, sku, sort_order
+         )
+         SELECT $1, p.id, $4, $5, u.id, u.name, u.factor,
+           $6, round($6 * u.factor, 3), $7, $8, COALESCE($9, p.hsn), COALESCE($10, p.gst_percent), p.name, p.sku, $11
+         FROM products p
+         JOIN units u ON u.id = $3 AND u.company_id = p.company_id
+         WHERE p.id = $2 AND p.company_id = $12 AND p.type = 'physical' AND p.is_active
+         RETURNING product_id
+       )
+       SELECT p.track_batch, p.track_expiry FROM inserted JOIN products p ON p.id = inserted.product_id`,
+      [billId, line.productId, line.unitId, line.batchNo, line.expiryDate, line.qty, line.rate, line.discountAmount, line.hsn, line.gstPercent, index, companyId],
+    );
+    if (!inserted.rows[0]) throw new BadRequestException("line needs an active physical product and a unit of this shop");
+    if (inserted.rows[0].track_batch && !line.batchNo) throw new BadRequestException("batch number is required");
+    if (inserted.rows[0].track_expiry && !line.expiryDate) throw new BadRequestException("expiry date is required");
+  }
+}
+
+async function insertPayments(client: PoolClient, companyId: string, billId: string, userId: string, billDate: string, payments: PaymentInput[]): Promise<void> {
+  for (const payment of payments) {
+    await client.query(
+      `INSERT INTO payments (company_id, purchase_bill_id, doc_date, mode, amount, note, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [companyId, billId, payment.docDate ?? billDate, payment.mode, payment.amount, payment.note, userId],
+    );
+  }
+}
+
+async function lockDraft(client: PoolClient, companyId: string, id: string): Promise<{ id: string; supplier_id: string; doc_date: Date | string }> {
+  if (!isUuid(id)) throw new BadRequestException("Invalid purchase bill id");
+  const result = await client.query<{ id: string; supplier_id: string; doc_date: Date | string; status: string }>(
+    "SELECT id, supplier_id, doc_date, status FROM purchase_bills WHERE id = $1 AND company_id = $2 FOR UPDATE",
+    [id, companyId],
+  );
+  if (!result.rows[0]) throw new NotFoundException("Purchase bill not found");
+  if (result.rows[0].status !== "draft") throw new BadRequestException("posted purchase bill cannot be changed");
+  return result.rows[0];
+}
+
+function toLine(row: Record<string, unknown>): PurchaseLine {
+  return {
+    id: String(row.id),
+    productId: String(row.product_id),
+    productName: String(row.product_name),
+    sku: String(row.sku),
+    batchNo: (row.batch_no as string | null) ?? null,
+    expiryDate: row.expiry_date ? day(row.expiry_date as Date | string) : null,
+    unitId: String(row.unit_id),
+    unitName: String(row.unit_name),
+    factor: Number(row.factor),
+    qty: Number(row.qty),
+    baseQty: Number(row.base_qty),
+    rate: Number(row.rate),
+    discountAmount: Number(row.discount_amount),
+    hsn: String(row.hsn),
+    gstPercent: Number(row.gst_percent),
+    taxableValue: Number(row.taxable_value),
+    cgstAmount: Number(row.cgst_amount),
+    sgstAmount: Number(row.sgst_amount),
+    igstAmount: Number(row.igst_amount),
+    lineTotal: Number(row.line_total),
+    sortOrder: Number(row.sort_order),
+  };
+}
+
+function toPayment(row: Record<string, unknown>): BillPayment {
+  return {
+    id: String(row.id),
+    status: row.status as "draft" | "posted",
+    docNo: (row.doc_no as string | null) ?? null,
+    docDate: day(row.doc_date as Date | string),
+    mode: row.mode as BillPayment["mode"],
+    amount: Number(row.amount),
+    note: String(row.note),
+  };
+}
+
+function toLot(row: Record<string, unknown>): PurchaseLot {
+  return {
+    id: String(row.id),
+    productId: String(row.product_id),
+    purchaseLineId: String(row.purchase_line_id),
+    batchNo: (row.batch_no as string | null) ?? null,
+    expiryDate: row.expiry_date ? day(row.expiry_date as Date | string) : null,
+    qtyOnHand: Number(row.qty_on_hand),
+    unitCost: Number(row.unit_cost),
+    hsn: String(row.hsn),
+    gstPercent: Number(row.gst_percent),
+  };
+}
+
+function lineInputs(value: unknown): LineInput[] {
+  if (!Array.isArray(value)) throw new BadRequestException("lines must be a list");
+  return value.map((entry, index) => {
+    const line = knownFields(
+      objectBody(entry),
+      ["productId", "unitId", "qty", "rate", "discountAmount", "hsn", "gstPercent", "batchNo", "expiryDate"],
+      `lines[${index}]`,
+    );
+    const qty = decimal(line.qty, "qty", 3, false);
+    const rate = money(line.rate, "rate", true);
+    const discountAmount = "discountAmount" in line ? money(line.discountAmount, "discountAmount", true) : 0;
+    if (discountAmount - qty * rate > 0.001) throw new BadRequestException("discount cannot exceed qty * rate");
+    return {
+      productId: uuidField(line.productId, "productId"),
+      unitId: uuidField(line.unitId, "unitId"),
+      qty,
+      rate,
+      discountAmount,
+      hsn: "hsn" in line && line.hsn !== null ? hsnValue(line.hsn) : null,
+      gstPercent: "gstPercent" in line ? gst(line.gstPercent) : null,
+      batchNo: "batchNo" in line ? blankToNull(text(line.batchNo, "batchNo")) : null,
+      expiryDate: "expiryDate" in line && line.expiryDate !== null && line.expiryDate !== "" ? isoDate(line.expiryDate, "expiryDate") : null,
+    };
+  });
+}
+
+function paymentInputs(value: unknown): PaymentInput[] {
+  if (!Array.isArray(value)) throw new BadRequestException("payments must be a list");
+  return value.map((entry, index) => {
+    const payment = knownFields(objectBody(entry), ["mode", "amount", "docDate", "note"], `payments[${index}]`);
+    if (payment.mode !== "cash" && payment.mode !== "upi" && payment.mode !== "bank") {
+      throw new BadRequestException("mode must be cash, upi, or bank");
+    }
+    return {
+      docDate: "docDate" in payment && payment.docDate !== null && payment.docDate !== "" ? isoDate(payment.docDate, "docDate") : null,
+      mode: payment.mode,
+      amount: money(payment.amount, "amount", false),
+      note: "note" in payment ? text(payment.note, "note") : "",
+    };
+  });
+}
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return value as Record<string, unknown>;
+}
+
+function objectBody(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new BadRequestException("Expected an object");
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown, field: string): string {
+  if (typeof value !== "string") throw new BadRequestException(`${field} must be a string`);
+  return value.trim();
+}
+
+function blankToNull(value: string): string | null {
+  return value === "" ? null : value;
+}
+
+function uuidField(value: unknown, field: string): string {
+  if (typeof value !== "string" || !isUuid(value)) throw new BadRequestException(`${field} must be an id`);
+  return value;
+}
+
+function taxModeOf(value: unknown): "inclusive" | "exclusive" {
+  if (value !== "inclusive" && value !== "exclusive") throw new BadRequestException("taxMode must be inclusive or exclusive");
+  return value;
+}
+
+function gst(value: unknown): number {
+  if (value !== 0 && value !== 5 && value !== 12 && value !== 18 && value !== 28) {
+    throw new BadRequestException("gstPercent must be 0, 5, 12, 18, or 28");
+  }
+  return value;
+}
+
+function money(value: unknown, field: string, allowZero: boolean): number {
+  return decimal(value, field, 2, allowZero);
+}
+
+function decimal(value: unknown, field: string, places: number, allowZero: boolean): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || (allowZero ? value < 0 : value <= 0)) {
+    throw new BadRequestException(allowZero ? `${field} must be zero or greater` : `${field} must be greater than 0`);
+  }
+  const scale = 10 ** places;
+  if (Math.abs(value * scale - Math.round(value * scale)) > 1e-6) {
+    throw new BadRequestException(`${field} supports at most ${places} decimal places`);
+  }
+  return value;
+}
+
+function isoDate(value: unknown, field: string): string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new BadRequestException(`${field} must be a date`);
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const date = Number(value.slice(8, 10));
+  const parsed = new Date(Date.UTC(year, month - 1, date));
+  if (parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== date) {
+    throw new BadRequestException(`${field} must be a date`);
+  }
+  return value;
+}
+
+function financialYear(iso: string): string {
+  const year = Number(iso.slice(0, 4));
+  const month = Number(iso.slice(5, 7));
+  const start = month >= 4 ? year : year - 1;
+  return `${start}-${String((start + 1) % 100).padStart(2, "0")}`;
+}
+
+function day(value: Date | string): string {
+  if (typeof value === "string") return value.slice(0, 10);
+  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+}
+
+function pageSize(value: unknown): number {
+  if (value === undefined || value === "") return 50;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) throw new BadRequestException("limit must be an integer from 1 to 100");
+  return parsed;
+}
+
+function pageOffset(value: unknown): number {
+  if (value === undefined || value === "") return 0;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) throw new BadRequestException("offset must be an integer of 0 or more");
+  return parsed;
+}
+
+function mapError(error: unknown): Error {
+  if (error instanceof BadRequestException || error instanceof NotFoundException) return error;
+  if (!error || typeof error !== "object" || !("code" in error)) {
+    return error instanceof Error ? error : new Error("Purchase bill save failed");
+  }
+  const pg = error as { code: string; message?: string };
+  if (pg.code === "P0001" || pg.code === "23514" || pg.code === "23503" || pg.code === "23502") {
+    return new BadRequestException(pg.message ?? "Invalid purchase bill");
+  }
+  return error instanceof Error ? error : new Error("Purchase bill save failed");
+}

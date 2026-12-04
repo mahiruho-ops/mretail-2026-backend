@@ -1,0 +1,708 @@
+# mRetail v1 API test report
+
+Living report. Updated after each module is tested. Each finding has an ID (`F-...`) so the coding agent can refer to it. Items marked **Decision needed** are product choices, not clear bugs.
+
+## Test setup
+
+- API: `http://localhost:4000/mretail/api`. Swagger: `/mretail/api/docs`.
+- Test company: **Demo Medical Store 6660** (`e632bfc9-ee35-42c4-98ef-156251a5b8ab`). All module tests ran here only.
+- Second company **Sharma Medical Store** (`444deab4-a36a-4172-b3b4-5459e9dbb63a`) is used only for read-only cross-company checks.
+- Method: requests run with `fetch` from the Swagger page, using the logged-in session cookie. Each check compares the HTTP status and error message with the value expected from the code and `v1-requirements.md`.
+- Test records use a `TEST <tag>` name prefix. Products and customers have no delete endpoint, so created records are listed under **Test records**.
+- Dates: all test documents are dated `2026-12-01`. Seeded data is dated `2026-11-30`. Stock reconciliation uses only the `2026-12-01` documents.
+- A pre-existing draft sale for **Anita Desai** (240, dated 2026-11-30) was not created by the tests and was left alone.
+- Dev database: test data is kept for development (decision, Dec 2). Reset it before any shared or pilot use. Production starts from an empty database: run migrations, then create the first real shop through the app. Do not copy this database anywhere real. Posted test documents cannot be deleted through the API.
+
+## Findings status (for the coding agent)
+
+| ID | Summary | Status | What shipped / evidence |
+|---|---|---|---|
+| F-P1 | Product saved without HSN | **Verified** | HSN required on goods and services, 4, 6, or 8 digits, on create and patch. Opening-stock and purchase line HSN overrides follow the same rule. Re-test: rows 1 to 10 pass (see Re-test). |
+| F-P2 | Swagger shows no field rules | **Verified** | All 24 request bodies have a schema with fields, types, required fields, and enums (checked in `/mretail/api/docs-json`). Swagger UI "Schema" tab checked by the coding agent on `POST /suppliers`: shows fields, required marks, and nested rules. |
+| F-C1 | GSTIN state prefix differs from `stateCode` | **Verified** | Create and patch reject a GSTIN whose first two digits differ from `stateCode`, on customers and suppliers. A GSTIN without `stateCode` is rejected. Re-test: pass on customers and suppliers. |
+| F-C2 | GSTIN checksum not validated | **Verified** | A changed check character is rejected on customers and suppliers. Re-test: pass on both. |
+| F-C3 | Cash customer name, phone, GSTIN editable | **Verified** | Setting `gstin` or `stateCode` on the cash customer returns 400. Phone and address can be changed (checked and reverted). Name stays editable (same code path as other fields). |
+| F-S1 | Sale and purchase drafts accept empty lines | **Verified (decision confirmed)** | Drafts may be saved without lines (work in progress). Post rejects an empty document. Confirmed by you. Row R2-12 passes ("Sale invoice needs a line"). |
+| F-S2 | Receipts and payments over the due accepted as drafts | **Verified** | Receipt and payment create and patch reject an amount over the current due. Post checks again. Receipts, payments and debit notes against draft sales or bills are rejected at create. Rows R2-1 to R2-5 and R2-15 pass. |
+| F-S3 | Credit note and debit note `amount` silently ignored when `qty > 0` | **Verified** | A line with `qty > 0` and `amount` returns 400 "amount is only for a price cut (qty 0); ...". Rows R2-6, R2-7 pass. |
+| F-S4 | Every `/post` endpoint returns 201 | **Verified (decision confirmed)** | Posts return 200 and creates stay 201. Confirmed by you. All seven post routes returned 200 (row R2-8). |
+| F-S5 | Unknown body fields silently ignored | **Verified** | Unknown fields return 400 "unknown field X", with the position for nested lines. Rows R2-9 to R2-11 pass (supplier create, product patch, sale line). Full sweep done in the gap pass: 24 of 24 bodies. |
+| F-S6 | Batch and expiry are checked only at post | **Verified (decision confirmed)** | Batch and expiry are checked at draft save and again at post. Confirmed by you. Rows R2-13 and R2-14 pass on purchase bill create and opening-stock patch. |
+| F-S7 | Receipts and payments have no print route | **Verified** | `GET /receipts/{id}/print` and `GET /payments/{id}/print` return a voucher. Re-test Dec 2: posted 200 with all fields, draft 400, unknown id 404. |
+| F-A1 | Session ends when the access token expires | **Verified** | Refresh path added, `AUTH_REFRESH_COOKIE` in env. Re-test Dec 2: `/me` 200 at 10:35:36 UTC, 16 minutes after the last call, with a 15-minute token. |
+| S-1 | Staff create schema lists `isActive`, but the route rejects it | **Fixed** (coding agent), re-tested Dec 4 | `POST /staff` now accepts `isActive`. `isActive: false` on create returns 201, inactive. See Staff section. |
+| Optional | Company `stateCode: null` message differs from customers | Open, minor | Wording only. See the note under Re-test row 26e. |
+| C-1 | Two sales posted at once on the same stock lot | **Verified** | Concurrency test, Dec 2: 3 of 3 rounds, one post 200 and one 400 "not enough stock", stock ends at 3. Also in the automated suite (`concurrency.test.ts`). |
+| C-2 | Deadlock or serialization error returns 500 | **Fixed** | A global filter maps Postgres `40P01` and `40001` from any route to 409 "Another document changed the same records at the same time. Nothing was saved; try again." The automated suite forces a real deadlock on a sale post and checks 409, the draft still a draft, stock unchanged, and a successful retry. Not practical to re-test by hand. |
+| C-3 | A non-batch sale line keeps its lot from draft time | **Fixed; re-test passes** (scenario A's expected result corrected, see C-4) | At post, if another post used up a lot the draft picked, lines of products that do not track batches move the missing quantity to other lots with the same HSN and GST %. The post goes through only if taxable value, CGST, SGST, IGST, round-off and grand total are unchanged. Otherwise 400 "stock on a lot picked for this draft has changed ...; save the draft again to re-pick lots and check the total". Saving the draft again re-picks lots and shows the new figures. If the product has too little stock in all lots, the message stays "not enough stock". Batch-tracked lines are never re-picked (the user chose the lot). See Open items. |
+| C-4 | Paise change from a split line rejects a post | **Closed: working as intended** (decision, Dec 2) | The strict rule is kept. For inclusive GST retail, a change in tax figures is not acceptable even when the grand total is the same. The post asks for a re-save, which shows the new figures. The re-test expectation for scenario A was wrong. See C-4. |
+
+Existing rows are not re-validated. On Dec 2 the two dev companies were given valid sample GSTINs (state 27 unchanged): Demo Medical Store `27AADCD4821M1ZI`, Sharma Medical Store `27AAJFS7356K1ZJ`. Documents posted before that keep the old GSTIN in their snapshot, as posted documents are immutable.
+
+## How to reproduce
+
+- Run from the Swagger page (`/mretail/api/docs`) in a browser logged in as a company owner. The checks use the session cookie, so no separate token is needed.
+- Each check compares the HTTP status and error message. Expected values come from the code and `v1-requirements.md`.
+- Rate limits: `RATE_LIMIT_POST_PER_MINUTE` (30) applies only to document posting, the `POST .../{id}/post` routes. Every other signed-in request, including creating products, customers, and purchase drafts, counts against `RATE_LIMIT_USER_PER_MINUTE` (300). No pause is needed except around posting.
+- A GSTIN used in a check must have a valid check character. Valid examples: `27ABCDE1234F1Z0`, `27AAAPL1234C1ZE`, `29AABCK1234M1ZG`. To make a new one, change only the state digits and recompute the last character.
+- Not a member of a company returns 404, not 403, by design: the API does not reveal that the company exists. This is not a mismatch.
+- Test records use a `TEST <tag>` prefix. A new run uses a new tag, so runs don't collide.
+
+## Module status
+
+| Module | Status | Checks | Findings |
+|---|---|---|---|
+| Session (`/me`) | Tested manually by user | - | - |
+| Company | Tested manually by user. Re-test rows run on a test company (rows 26a–26g) | 7 re-test | F-C1 (verified) |
+| Units | Tested manually by user | - | - |
+| Products | Done, re-test done | 54 + 10 re-test (rows 1 to 10) | F-P1 (verified), F-P2 (verified) |
+| Customers | Done, re-test done | 57 + 10 re-test (rows 11 to 17, 23 to 25) | F-C1, F-C2, F-C3 (verified) |
+| Customer balances | Done. Seeded balances rechecked at end: Ravi Traders 760, Bengaluru Clinic 448 | 8 + final check | - |
+| Suppliers | Done, re-test done | Not counted | F-C1, F-C2 (verified on suppliers), F-S5 |
+| Sales | Done | Not counted | F-S1, F-S5, F-S6 |
+| Receipts | Done | Not counted | F-S2, F-S4 |
+| Credit notes | Done | Not counted | F-S3, F-S4 |
+| Purchase bills | Done | Not counted | F-S1, F-S6 |
+| Payments | Done | Not counted | F-S2, F-S4 |
+| Debit notes | Done | Not counted | F-S2, F-S3, F-S4 |
+| Stock and lots | Done, reconciled | 4 products, 0 negative lots | - |
+
+"Not counted" means per-check counts were not recorded during the run. Each section lists what was checked and the outcome. Counts can be re-run if needed.
+
+---
+
+## Products
+
+**Result:** 54 checks, all as designed. "List under a company you are not a member of" returns 404 `Company not found`; 404 is the intended response for non-members.
+
+| Area | Result |
+|---|---|
+| Create physical (batch and expiry on) and service | 201, fields saved correctly |
+| Create with GST 0% | 201 |
+| Validation: type, GST slab (7 and `"12"` rejected), name, SKU, HSN type, flags, UUID format, array body, malformed JSON | 400 with clear messages |
+| Service with batch or expiry tracking | 400 |
+| Unit from another company | 400, "product unit must be a base unit of the same company" |
+| Derived unit (`strip of 10`) as product unit | 400, as the requirements say a product has one base unit |
+| Duplicate SKU on create and on patch | 409 |
+| Get by id: invalid id, unknown id, id under the other company | 400, 404, 404 |
+| List: filters, search, `%` treated literally, limit and offset | Correct. Bad values return 400 |
+| Patch: partial update, `isActive` on and off, type change to service, empty body | Correct |
+| Type change to service while batch tracking is on | 400 |
+| No cookie on GET and POST | 401 |
+
+### F-P1: HSN is optional on products (Verified)
+
+- Observed: a physical product created without `hsn` was saved with `hsn: ""` (201).
+- Decision: HSN is required on goods and services (SAC for services), as 4, 6, or 8 digits.
+- Also found in review: an `hsn` override on an opening-stock or purchase line accepted `""`.
+- Shipped: shared `hsnValue()` in `src/common/gst.ts`.
+- Verified: re-test below (rows 1 to 10 pass).
+
+### F-P2: API docs show no field rules (applies to all modules) (Verified)
+
+- Observed: in the OpenAPI JSON, each request body was `type: object` with one example.
+- Decision: describe the bodies in `src/swagger.ts` instead of typed DTO classes. The services validate by hand.
+- Shipped: all 24 request bodies have a field schema. Checked in `/mretail/api/docs-json`: `required`, `enum`, and types present on products, customers, suppliers, and opening stock.
+
+### Not yet verified (Products)
+
+- Once a product is on a sale, purchase, or opening-stock line, its type, unit, and batch or expiry tracking cannot change. Covered by the automated suite (`npm run test:e2e`, masters tests); a manual check during sales and purchases is optional.
+
+---
+
+## Customers
+
+**Result:** 57 checks, all as designed after F-C1 was fixed (56 matched before, the one that didn't was F-C1).
+
+| Area | Checks | Result |
+|---|---|---|
+| List: default, `isCash` and `isActive` filters, search by phone and by GSTIN (case-insensitive), paging, bad parameters | 11 | As expected. Cash customer appears only with `isCash=true` |
+| Create: full, minimal (name only), GSTIN stored in uppercase, validation (name, `isCash`, state code, GSTIN length and symbols, phone type, array body), duplicate GSTIN | 14 | As expected |
+| Get by id: invalid id, unknown id, id under the other company | 4 | 400, 404, 404 |
+| Patch: phone, `isActive` on and off, state, clear GSTIN, restore | 6 | As expected |
+| Cash customer: deactivate (400), `isCash` change (400), reactivate (200) | 3 | As expected |
+| Patch errors: empty body, invalid and unknown id, duplicate GSTIN (409), state code, `isActive` type, blank name, phone type, `isCash` | 9 | As expected |
+| Balances: new customer 0, cash customer 0, Ravi Traders 760, unknown id 404, supplier id used as customer 404, other company 404, `nonZero` filter, `limit=0` 400 | 8 | As expected. Ravi Traders and Bengaluru Clinic rechecked at end of testing: 760 and 448 |
+| No cookie on GET and POST | 2 | 401 |
+
+Notes:
+
+- Duplicate GSTIN is blocked per company on create and on patch (409).
+- The cash customer cannot be deactivated or changed to a non-cash customer.
+
+### F-C1: GSTIN state prefix is not checked against the state code (Verified)
+
+- Observed: POST with `stateCode: "27"` and GSTIN `29...` returned 201. PATCH setting `stateCode: "29"` on a `27...` customer returned 200.
+- Decision: reject when the first two GSTIN digits differ from `stateCode`. Keep `stateCode` as its own field.
+- Edge case decided: a GSTIN without `stateCode` is rejected. A registered business always has a state.
+- Shipped: shared `assertGstinState()` in `src/common/gst.ts`, used by customers, suppliers, and the company.
+- Verified: see Re-test.
+
+### F-C2: GSTIN checksum is not validated (Verified)
+
+- Decision: validate the check character on customers, suppliers, and the company.
+- Shipped: `gstinValue()` in `src/common/gst.ts`. Error: "gstin check character is wrong; check the GSTIN for typos".
+- Verified: see Re-test (customer and supplier).
+
+### F-C3: Cash customer can be renamed and given phone or GSTIN (Verified)
+
+- Decision: allow name, phone, and address. Block GSTIN and state.
+- Shipped: patch on the cash customer with a non-null `gstin`, `stateCode`, or `stateName` returns 400 "cash customer has no GSTIN or state, so walk-in sales stay intra-state".
+- Verified: see Re-test.
+
+---
+
+## Suppliers
+
+**Result:** the F-C1 and F-C2 rules work on suppliers. One new finding (F-S5).
+
+| Area | Result |
+|---|---|
+| Create with GSTIN prefix different from `stateCode` | 400 "gstin state code must match stateCode" |
+| Create with GSTIN and no `stateCode` | 400 "stateCode is required when gstin is set" |
+| Create with changed check character | 400 "gstin check character is wrong; check the GSTIN for typos" |
+| Create with matching GSTIN and `stateCode` | 201 |
+| Patch `stateCode` to `29` on a `27` GSTIN supplier | 400 "gstin state code must match stateCode" |
+| Patch duplicate GSTIN | 409 (the first attempt used a fresh GSTIN and correctly returned 200; the second used an existing GSTIN and returned 409) |
+| Seeded balances: Karnataka Hygiene Distributors and Pune Pharma Agency | 562 and 840, unchanged at end of testing |
+| `TEST M16R2 Supplier` after payments | balance 419, unapplied 0 |
+
+### F-S5: Unknown body fields are silently ignored (Verified)
+
+- Observed (round 1): supplier POST with `bogusField` returned 201. The field was dropped.
+- Shipped: unknown fields return 400 "unknown field X" (nested as `lines[1].disc`). Rows R2-9 to R2-11 pass. Swept across all 24 request bodies in the gap pass.
+
+---
+
+## Sales
+
+**Result:** sale drafts, posting, stock moves, lot allocation, and cash rules behave as designed. Two findings (F-S1, F-S6), and the sale line checks from F-S5 apply.
+
+| Area | Result |
+|---|---|
+| Posted sale invoices `INV/2026-27/0004` to `0016` (13 on `2026-12-01`) | Posted with the expected totals, round-off, and stock moves |
+| Oversell (qty 100000) | 400 "not enough stock" at draft |
+| Expired lot | 400 "this lot has expired" at draft |
+| Lot allocation | Nearest expiry first, then oldest lot. A sale spanning lots makes one line per lot. Confirmed with lots `7da07f73` (cost 40) and `51a068ea` (cost 45) |
+| Cash walk-in not fully paid | 400 "cash customer sale must be fully paid" |
+| Tax | Retail is GST-inclusive by default, wholesale exclusive. Intra-state gives CGST and SGST, inter-state gives IGST. Round-off to the nearest rupee |
+| GST override on a line | Dec 2. Draft with line `gstPercent: 0` on Basmati: line 0%. Control draft without override: line 5% (the lot's GST). Both drafts deleted |
+| Empty-line draft | 201 (F-S1) |
+| Batch-missing draft | 201, post fails (F-S6) |
+| Counter exchange (service) | First run used retail (GST-inclusive), so the 590 service totalled 500. The 490 + 100 mismatch in my script was my arithmetic. The system is correct |
+
+### F-S1: Drafts accept empty lines (Verified, decision confirmed)
+
+- Observed: a sale draft with no lines returned 201. A purchase draft with no lines returned 201, and posting it returned 400 "Purchase bill needs a line".
+- Decision (confirmed): drafts may be saved without lines. Post rejects an empty document.
+- Round 2 (R2-12): empty sale draft 201, post 400 "Sale invoice needs a line".
+
+### F-S6: Batch and expiry are checked only at post (Verified, decision confirmed)
+
+- Observed (round 1): drafts with a missing batch or expiry returned 201. Posting returned 400 "batch number is required" or "expiry date is required".
+- Shipped: checked at draft save and at post. Round 2: purchase bill create without `batchNo` returns 400 "batch number is required" (R2-13). Opening-stock patch without `expiryDate` returns 400 "expiry date is required" (R2-14). Both use Paracetamol, the only product tracking batch and expiry.
+- Not checked this round: sale drafts (sale lines are allocated from lots, so batch does not come from the request).
+
+---
+
+## Receipts
+
+**Result:** receipts post correctly and cannot change after posting. Over-due receipts are accepted as drafts (F-S2).
+
+| Area | Result |
+|---|---|
+| Posted receipts `RCT/2026-27/0004` to `0006` | Posted, balance moves as expected |
+| Receipt over the invoice due, as draft | 201 |
+| Same receipt at post | 400 "receipt exceeds the invoice due" |
+| Posted receipt PATCH and DELETE | 400 (posted documents are immutable) |
+| Credit application to an invoice | Verified. Balance math matches the formula in `v1-db.md` |
+| Unapplied credit | Verified on `TEST M2XP5 Credit27` |
+
+### F-S2: Drafts over the due or against a draft are accepted, rejected only at post (Verified)
+
+- Observed:
+  - Receipt over the invoice due: draft 201, post 400 "receipt exceeds the invoice due".
+  - Payment over the bill due: draft 201, post 400 "payment exceeds the bill due".
+  - Payment against a draft bill: draft 201, post 400 "payment is against a posted purchase bill".
+  - Debit note against a draft bill: draft 201, post 400 "debit note is against a posted purchase bill".
+- Inconsistency: a debit note over the line value is rejected at draft ("debit exceeds the value left on the purchase line"). Receipts, payments, and debit notes against drafts are not checked at draft.
+- Result: fixed. Create and patch are checked at draft, and post checks again. Rows R2-1 to R2-5 and R2-15 pass.
+
+### F-S4: Every `/post` endpoint returns 201 (Verified, decision confirmed)
+
+- Observed (round 1): sale, receipt, credit note, purchase bill, payment, and debit note posts all returned 201.
+- Decision (confirmed): posts return 200, creates stay 201. Row R2-8: all seven post routes (opening stock, sale, receipt, credit note, purchase bill, payment, debit note) returned 200.
+
+---
+
+## Credit notes
+
+**Result:** price cuts and returns post and move stock or balance correctly. Amounts on returns are silently dropped (F-S3).
+
+| Area | Result |
+|---|---|
+| Return of a sale line (qty 1 of sanitizer) | Posted as `CN/2026-27/0001`, stock back by 1, customer balance reduced |
+| Price cut (qty 0, amount 10) | Posted as `CN/2026-27/0002`, grand total 12 (GST applied) |
+| Return on a line with `amount` 10000 (qty 1 of a 590 service) | Posted as `CN/2026-27/0003`, `amount` null, grand total 590 (F-S3) |
+| Cash walk-in return (qty 1 of sanitizer) | Posted as `CN/2026-27/0004`, stock back by 1 (counted in stock reconciliation) |
+| Posted CN PATCH and DELETE | 400, immutable |
+
+### F-S3: Credit note `amount` is ignored when `qty > 0` (Verified)
+
+- Observed (round 1): `CN/2026-27/0003` with qty 1 and amount 10000 on a 590 line posted with amount null and grand total 590, no error. Same on debit notes (`DN/2026-27/0003`).
+- Requirement: a return or price cut cannot exceed the line value.
+- Shipped: `qty > 0` with `amount` returns 400 "amount is only for a price cut (qty 0); a return is valued from the sale line" (credit note) or "... from the bill line" (debit note). Rows R2-6, R2-7 pass.
+
+---
+
+## Purchase bills
+
+**Result:** bills post with correct tax and lots. Empty lines and missing batch or expiry are accepted as drafts (F-S1, F-S6). One test-script error (wrong unit) is noted and was not a system bug.
+
+| Area | Result |
+|---|---|
+| `PB/2026-27/0003` | Posted 232, round-off −0.4, IGST (supplier state 29, company 27). The 231 I first expected was my arithmetic error |
+| `PB/2026-27/0004` | Same batch `PCM-NEW1` at cost 2.5 creates a separate lot (lots are not merged by batch) |
+| `PB/2026-27/0005` | Posted 269, round-off 0.2. Cough Syrup line |
+| Draft bill with a unit that isn't the product's base unit | 400 "unit does not belong to the product base unit". My script used PIECE for Basmati (base unit kg). Correct behaviour |
+| Draft with batch missing | 201, post 400 "batch number is required" (F-S6) |
+| Draft with expiry missing | 201, post 400 "expiry date is required" (F-S6) |
+| Draft with no lines | 201, post 400 "Purchase bill needs a line" (F-S1) |
+| Re-run: Basmati with base unit kg, then payment and debit note drafts | Checked in the Payments and Debit notes sections below |
+
+---
+
+## Payments
+
+**Result:** payments post correctly and are immutable. Over-due payments and payments against draft bills are accepted as drafts (F-S2).
+
+| Area | Result |
+|---|---|
+| `PAY/2026-27/0003`, 10 on `PB/2026-27/0005` | Posted. Supplier balance now 419 (after the 100 cash payment and this 10) |
+| Payment amount 0 | 400 |
+| Unknown bill | 404 "Purchase bill not found" |
+| Posted payment PATCH and DELETE | 400 "posted payment cannot be changed" |
+| Payment 500 against a bill with due 159, as draft | 201 |
+| Same payment at post | 400 "payment exceeds the bill due". Draft deleted |
+| Payment against a draft bill | Draft 201, post 400 "payment is against a posted purchase bill" (F-S2). Draft deleted |
+
+Supplier balance for `TEST M16R2 Supplier` at end of testing: 529 of posted bills, less 110 of payments, less 75 of debit notes, gives 344. The endpoint returned 344 (unapplied 0). Checked against the formula in `v1-db.md`.
+
+---
+
+## Debit notes
+
+**Result:** debit notes post, reduce stock and balance, and cannot change after posting. A value check exists at draft, but the amount field is silently dropped when `qty > 0` (F-S3).
+
+| Area | Result |
+|---|---|
+| Unknown `purchaseLineId` | 400 "debit note line must use a purchase line of this bill" |
+| Against a draft bill | Draft 201, post 400 "debit note is against a posted purchase bill" (F-S2). Draft deleted |
+| Qty 11 on a 10-unit purchase line | 400 at draft, "debit exceeds the value left on the purchase line" (rejected early, correct) |
+| Price cut (qty 0, amount 5) | Posted `DN/2026-27/0001`, grand total 6 (GST applied). No stock change |
+| Goods return (qty 1) on Paracetamol `PCM-NEW1` | Posted `DN/2026-27/0002`, grand total 2. Lot `PCM-NEW1` 10 → 9 |
+| Qty 1 with `amount` 10000 on a Cough Syrup line (line 4 × 60, GST 12%) | Posted `DN/2026-27/0003` at grand total 67 (line 67.20). `amount` ignored (F-S3). Lot `SYR-N1` −1 |
+| Posted DN PATCH and DELETE | 400 "posted debit note cannot be changed" |
+| Print `DN/2026-27/0002` | 200 |
+
+### Debit note findings
+
+- **F-S3** (see Credit notes). The `amount` on `DN/2026-27/0003` was ignored and the return posted at full line value.
+- **F-S2** (see Receipts): drafts against draft bills are accepted and fail at post.
+
+---
+
+## Stock and lots
+
+**Result:** stock reconciles exactly for all four test products. No negative lots.
+
+Round 1 reconciliation. Expected = opening stock + purchases − sales + returns − debit notes, using the round 1 posted documents dated `2026-12-01`. Rounds 2 and 3 are below the table.
+
+| Product | Opening | Purchases | Sales | Returns (CN) | Debit notes | Expected | Actual | Match |
+|---|---|---|---|---|---|---|---|---|
+| Hand Sanitizer 500ml | 69 | 0 | 51 | +2 | 0 | 20 | 20 | Yes |
+| Cough Syrup 100ml | 37 | 4 | 1 | 0 | −1 | 39 | 39 | Yes |
+| Paracetamol 500mg | 200 | 20 | 0 | 0 | −1 | 219 | 219 | Yes |
+| Basmati Rice | 80 | 5 | 0 | 0 | 0 | 85 | 85 | Yes |
+
+Documents counted: 13 sales, 4 credit notes, 3 debit notes, 3 purchase bills (all posted, all dated `2026-12-01`).
+
+| Check | Expected | Result |
+|---|---|---|
+| Negative lots | 0 | 0 |
+| `GET /stock?limit=0` | 400 | 400 |
+| `GET /stock/lots?limit=0` | 400 | 400 |
+
+After round 2 (new documents dated 2026-12-01: sale `INV/2026-27/0017` took 1 sanitizer; opening stock `OS/2026-27/0002` and purchase `PB/2026-27/0006` each added 1 Paracetamol), stock is Sanitizer 19, Paracetamol 221, Cough Syrup 39, Basmati 85. All match the expected values. Lots are still non-negative.
+
+Not yet checked: `limit=101` on stock and sales lists, and the default list size.
+
+---
+
+## Re-test after fixes
+
+Each row was run on the dev server. Message is the value returned by the API.
+
+| # | Check | Expected | Result | Actual message |
+|---|---|---|---|---|
+| 1 | POST physical product without `hsn` | 400 | PASS | "hsn must be 4, 6, or 8 digits" |
+| 2 | POST physical product with `hsn: ""` | 400 | PASS | "hsn must be 4, 6, or 8 digits" |
+| 3 | POST physical product with `hsn: "30041"` | 400 | PASS | "hsn must be 4, 6, or 8 digits" |
+| 4 | POST service without `hsn` | 400 | PASS | "hsn must be 4, 6, or 8 digits" |
+| 5 | POST product with `hsn` `3004` | 201 | PASS | Created `TEST M3RT Prod4` |
+| 6 | POST product with `hsn` `300490` | 201 | PASS | Created `TEST M3RT Prod6` |
+| 7 | POST product with `hsn` `30049099` | 201 | PASS | Created `TEST M3RT Prod8` |
+| 8 | PATCH product `hsn: ""` | 400 | PASS | "hsn must be 4, 6, or 8 digits" |
+| 9 | POST purchase bill with a line `hsn: ""` | 400 | PASS | "hsn must be 4, 6, or 8 digits" (nothing saved) |
+| 10 | POST opening stock with a line `hsn: ""` | 400 | PASS | "hsn must be 4, 6, or 8 digits" (nothing saved) |
+| 11 | POST customer `stateCode: "27"`, GSTIN starting `29` | 400 | PASS | "gstin state code must match stateCode" |
+| 12 | POST customer with GSTIN and no `stateCode` | 400 | PASS | "stateCode is required when gstin is set" |
+| 13 | POST customer with the last GSTIN character changed | 400 | PASS | "gstin check character is wrong; check the GSTIN for typos" |
+| 14 | POST customer `stateCode: "27"` with valid `27` GSTIN | 201 | PASS | Created `TEST M3RT Cust27` |
+| 15 | PATCH customer `stateCode: "29"` on a `27...` customer | 400 | PASS | "gstin state code must match stateCode" |
+| 16 | PATCH customer `stateCode: null` on a customer with a GSTIN | 400 | PASS | "stateCode is required when gstin is set" |
+| 17 | PATCH customer `gstin`, `stateCode`, `stateName` together, matching | 200 | PASS | Created `TEST M3RT Cust29`, state 29 |
+| 18 | POST supplier `stateCode: "27"` with GSTIN `29...` | 400 | PASS | "gstin state code must match stateCode" |
+| 19 | POST supplier with GSTIN and no `stateCode` | 400 | PASS | "stateCode is required when gstin is set" |
+| 20 | POST supplier with the last GSTIN character changed | 400 | PASS | "gstin check character is wrong; check the GSTIN for typos" |
+| 21 | POST supplier with valid `27` GSTIN and `stateCode` | 201 | PASS | Created `TEST M3RT Sup27` |
+| 22 | PATCH supplier `stateCode: "29"` on a `27...` supplier | 400 | PASS | "gstin state code must match stateCode" |
+| 23 | PATCH cash customer `gstin` (non-null) | 400 | PASS | "cash customer has no GSTIN or state, so walk-in sales stay intra-state" |
+| 24 | PATCH cash customer `stateCode` (non-null) | 400 | PASS | "cash customer has no GSTIN or state, so walk-in sales stay intra-state" |
+| 25 | PATCH cash customer `phone` and `address` | 200 | PASS | Set, then reverted to empty (200) |
+| 26a | Company POST with `stateCode` 27 and GSTIN `29...` | 400 | PASS | "gstin state code must match stateCode" (nothing created) |
+| 26b | Company POST with a changed check character | 400 | PASS | "gstin check character is wrong; check the GSTIN for typos" (nothing created) |
+| 26c | Company POST with valid `27` GSTIN | 201 | PASS | Created `TEST M3RT Company` (test record, see below) |
+| 26d | PATCH company `stateCode: "29"` alone, on the test company | 400 | PASS | "gstin state code must match stateCode" |
+| 26e | PATCH company `stateCode: null` | 400 | PASS | "stateCode must be a 2-digit GST state code" (different text from customers, see note) |
+| 26f | PATCH company `gstin`, `stateCode`, `stateName` together, matching | 200 | PASS | Test company now state 29, GSTIN `29JRLCP5017VXZA` |
+| 26g | Demo and Sharma GSTIN and state after the above | Unchanged | PASS | Demo `27DEMO8F2DCB4A4` / 27, Sharma `27ABCDE1234F1Z5` / 27 |
+| 27 | Swagger: open any POST or PATCH body and switch to **Schema** | Fields, types, required, allowed values shown | PASS | All 24 bodies have a schema in `docs-json` (checked by me). The UI "Schema" tab was checked on `POST /suppliers` by the coding agent, not by me |
+
+**Note on rows 26a–26g (company):** run against a new test company, `TEST M3RT Company` (`fcf8dd2e-79ef-4725-8cbf-c31f097406fe`), not against Demo or Sharma. A PATCH on Demo that wrongly succeeded would have changed its state, which you asked me not to do. Demo and Sharma GSTIN and state were checked before and after: unchanged.
+
+**Note on row 26e:** the company returns "stateCode must be a 2-digit GST state code" for `stateCode: null`, while a customer with a GSTIN returns "stateCode is required when gstin is set". Both reject the request. Consider aligning the text (minor).
+
+**Note on row 25:** the cash customer's name, phone, and address were changed and then reverted to their original empty values. The cash customer's GSTIN and state were not touched.
+
+---
+
+## Test records
+
+Records created by tests. Names and IDs are copied from the dev database. None of them is on a posted document except as noted.
+
+Products (cannot be deleted through the API):
+
+| Name | SKU | ID |
+|---|---|---|
+| `TEST M0JDO Prod` | - | from the products run |
+| `TEST M0JDO Svc8` | - | from the products run |
+| `TEST M3RT Prod4` | `M3RT-P4` | `e203c6b9-6631-415d-ac20-d79ad12ce523` |
+| `TEST M3RT Prod6` | `M3RT-P6` | `bf161e58-0877-4c5e-b260-bf333227ef86` |
+| `TEST M3RT Prod8` | `M3RT-P8` | `8268b244-1da4-4ab4-99a2-b04cd0e15e48` |
+| `TEST M5RC Soap 1` (TEST M3RT Company) | `M5RC-S1` | `fc1b9ac5-46e0-4ddd-85b6-d12e1d28ea1a` |
+| `TEST M5RC Soap 2` (TEST M3RT Company) | `M5RC-S2` | `df32dd8c-a1ba-4508-9bec-8f8af0991481` |
+| `TEST M5RC Soap 3` (TEST M3RT Company) | `M5RC-S3` | `7a596a50-6a3d-405f-ba14-234cf12311f2` |
+
+Customers:
+
+| Name | ID |
+|---|---|
+| `TEST M2XP5 Credit27` | `e8f0923e-...` (on posted sales and receipts) |
+| `TEST M2XP5 Inter29` | `2eb66224-...` (on posted sales) |
+| `TEST M3RT Cust27` | `9ef82d88-f805-49c6-848f-ee87d6a5c1de` |
+| `TEST M3RT Cust29` | `f2028d75-4c31-43a4-9eec-f6727c3c99d4` |
+| `TEST M5RC Cust` (TEST M3RT Company) | `604819aa-070d-4322-90ce-75f908bf25d5` |
+
+Companies (created through the API, cannot be deleted through it):
+
+| Name | ID |
+|---|---|
+| `TEST M3RT Company` (GSTIN `29JRLCP5017VXZA`, state 29 after the company re-test) | `fcf8dd2e-79ef-4725-8cbf-c31f097406fe` |
+
+Suppliers:
+
+| Name | ID |
+|---|---|
+| `TEST M16R2 Supplier` | `586c86a7-0c50-4c3d-af73-096818defe1e` (on posted bills, payments, and debit notes) |
+| `TEST M3RT Sup27` | `b17592eb-8ea1-45e4-b944-d8c9b93e1ef5` |
+
+Documents (all dated `2026-12-01`, all posted):
+
+- Sales: `INV/2026-27/0004` to `0016` (13), including walk-in cash sales and a counter exchange.
+- Receipts: `RCT/2026-27/0004` to `0006`.
+- Credit notes: `CN/2026-27/0001` to `0004`.
+- Debit notes: `DN/2026-27/0001` to `0003`.
+- Purchase bills: `PB/2026-27/0003` to `0005`.
+- Uninvited-user flow (Dec 2, second account `tanmoy.duke@gmail.com`, user id `f73217f4-1c81-4e2e-bc9e-70ee35d1b1e5`): company `TEST M4UN Shop` `1a426b1e-526a-4080-8283-ca20623e8cb6` (GSTIN `27AABCT1234M1ZB`, owner), product `TEST M4UN Soap` `ccc29409-140c-43a2-a15b-e687a94649c6` (SKU `M4UN-SOAP`), opening stock `OS/2026-27/0001` (posted, 5 pieces). Document numbers are per company.
+- Round 3 documents (all posted, dated `2026-12-01`, Dec 2 lot GST check): opening stock `OS/2026-27/0003` (Sanitizer +1, lot at GST 5; the back-out sale took an older GST 18 lot by FIFO, so this GST 5 unit is still on hand as a leftover lot) and `OS/2026-27/0004` (Paracetamol +1, batch `TST-GST5-DEC26`, expiry `2028-12-31`, GST 5); sales `INV/2026-27/0018` (Paracetamol 1 from that batch, grand 50) and `INV/2026-27/0019` (Sanitizer 1, grand 100). Both sales are on `TEST M3RT Cust27`. Each product's on-hand count nets to its pre-check value (Sanitizer 19, Paracetamol 221).
+- Round 2 documents (all posted, dated `2026-12-01`): sale `INV/2026-27/0017` (on `TEST M3RT Cust27`), receipt `RCT/2026-27/0008`, credit note `CN/2026-27/0005`, opening stock `OS/2026-27/0002`, purchase bill `PB/2026-27/0006` (on `TEST M3RT Sup27`), payment `PAY/2026-27/0004`, debit note `DN/2026-27/0004`.
+- Payments: `PAY/2026-27/0003`, plus the earlier payments on `TEST M16R2 Supplier` that total 100 (numbers not recorded).
+
+Cleaned up during testing (deleted, not on any posted document):
+
+- Three draft counter-exchange sales (500 each) that failed at post.
+- One draft sale for `TEST M2XP5 Credit27` (590).
+- Three purchase drafts with batch missing, expiry missing, and no lines (rejected at post).
+- A draft Basmati purchase bill and its draft payment and debit note from the payment and debit note checks.
+- Two draft Basmati sales from the GST override check (Dec 2), deleted after the check.
+- C-3 re-test (Dec 2 evening, `TEST M3RT Company`): products `TEST M5RC C3 Expiry A` (`b3fda6e2-dec7-4ff7-b60e-5545cd288318`), `TEST M5RC C3 Gst B` (`45350bf3-6b94-46b3-b97f-ee8bf757a1ff`), `TEST M5RC C3 Single` (`5e77cdff-7b2f-4803-baed-020d1de9c330`). Opening stock `OS/2026-27/0004` (A), `0005` (B), `0006` (C). Posted sales `INV/2026-27/0004` and `0005` (A), `0006` and `0007` (B), `0008` (C). One draft from C is still open: the second 7-piece draft, rejected at post. Customer `TEST M5RC Cust` (`604819aa-070d-4322-90ce-75f908bf25d5`).
+- Concurrency test (Dec 2, `TEST M3RT Company`): opening stock `OS/2026-27/0001` to `0003` (10 pieces each of `TEST M5RC Soap 1` to `3`); posted sales `INV/2026-27/0001` (`e003473e-6ded-4586-b200-d9873c192baf`), `INV/2026-27/0002` (`482fb0a6-3508-4198-a2c3-28f7af8433ca`), `INV/2026-27/0003` (`fb031183-a696-43cd-b880-756d951117df`), 7 pieces each. The rejected second drafts were kept as drafts: `2ec15594-c436-4598-b4a5-290d8dd5856a`, `56cf8294-b0bb-4606-957f-378770af6e70`, `dbc4ef11-0956-4f62-930d-b9bf7abbe823`.
+
+Earlier `TEST C0S4C`, `TEST C108R`, and `TEST CB5AM` records were deleted from the dev database in an earlier round.
+
+---
+
+## Re-test round 2 (F-S fixes)
+
+Run on the dev server on 2026-12-01, after the API restart at 6:50 PM (it was serving the new code). Demo company only. Test records: customer `TEST M3RT Cust27`, supplier `TEST M3RT Sup27`. Result and Actual message are what the API returned. All 15 rows pass.
+
+| # | Check | Expected | Result | Actual message |
+|---|---|---|---|---|
+| R2-1 | POST receipt with amount over the invoice due | 400 "receipt exceeds the invoice due" | PASS | "receipt exceeds the invoice due" |
+| R2-2 | POST receipt within the due, then PATCH its amount over the due | 201, then 400 "receipt exceeds the invoice due" | PASS | 201 for amount 10 (draft). PATCH to over-due: "receipt exceeds the invoice due". Draft deleted |
+| R2-3 | Two draft receipts that each fit the due but not together: post the first, then the second | 200, then 400 "receipt exceeds the invoice due" | PASS | Both drafts 201. Post first: 200 (`RCT/2026-27/0008`). Post second: "receipt exceeds the invoice due". Second draft deleted |
+| R2-4 | POST payment with amount over the bill due | 400 "payment exceeds the bill due" | PASS | "payment exceeds the bill due" |
+| R2-5 | POST payment within the due, then PATCH its amount over the due | 201, then 400 "payment exceeds the bill due" | PASS | 201 for amount 10 (draft). PATCH to over-due: "payment exceeds the bill due". Draft deleted |
+| R2-6 | POST credit note line `qty: 1, amount: 1` | 400 "amount is only for a price cut (qty 0); ..." | PASS | "amount is only for a price cut (qty 0); a return is valued from the sale line" |
+| R2-7 | POST debit note line `qty: 1, amount: 1` | 400 "amount is only for a price cut (qty 0); ..." | PASS | "amount is only for a price cut (qty 0); a return is valued from the bill line" |
+| R2-8 | POST `.../{id}/post` on each document type | 200 (create still 201) | PASS | All seven returned 200: opening stock `OS/2026-27/0002`, sale `INV/2026-27/0017`, receipt `RCT/2026-27/0008`, credit note `CN/2026-27/0005`, purchase bill `PB/2026-27/0006`, payment `PAY/2026-27/0004`, debit note `DN/2026-27/0004`. Their creates returned 201 |
+| R2-9 | POST supplier with `bogusField` | 400 "unknown field bogusField" | PASS | "unknown field bogusField" |
+| R2-10 | PATCH product with `gst: 5` (should be `gstPercent`) | 400 "unknown field gst" | PASS | "unknown field gst" |
+| R2-11 | POST sale with a second line containing `disc: 5` | 400 "unknown field lines[1].disc" | PASS | "unknown field lines[1].disc" |
+| R2-12 | POST sale draft with no lines, then post it | 201, then 400 "... needs a line" (F-S1) | PASS | Draft 201. Post: "Sale invoice needs a line". Draft deleted |
+| R2-13 | POST purchase bill with a batch-tracked product and no `batchNo` | 400 "batch number is required" | PASS | "batch number is required" (Paracetamol, batch and expiry tracked) |
+| R2-14 | PATCH a draft opening stock with an expiry-tracked line and no `expiryDate` | 400 "expiry date is required" | PASS | "expiry date is required" (Paracetamol). The same draft then posted, see R2-8 |
+| R2-15 | POST receipt against a draft sale; POST payment and debit note against a draft bill | 400 "... is against a posted sale invoice / purchase bill" | PASS | Receipt: "receipt is against a posted sale invoice". Payment: "payment is against a posted purchase bill". Debit note: "debit note is against a posted purchase bill". All three rejected at create |
+
+**Round 2 notes:**
+
+- Products used: Sanitizer and Basmati are not batch or expiry tracked, so R2-13 and R2-14 used Paracetamol, the only product tracking both.
+- **Correction to my earlier F-S2 note.** The coding agent's note guessed the earlier "draft 201, post 400" came from a payment inside the bill's `payments` list. That isn't what happened. My earlier test posted a standalone `POST /payments` with `purchaseBillId` set to a draft bill, and the create was accepted. Round 2 shows the standalone create is now rejected (R2-15). The fix is confirmed by the test, not by the note.
+- Test records for round 2 are listed under **Test records**.
+
+## Gap pass (after round 2)
+
+Run on 2026-12-01, Demo company, using the existing test records. Each row is the value the API returned.
+
+| Area | Checks | Result |
+|---|---|---|
+| Print: sale, credit note, purchase bill, debit note | 4 | 200 each, JSON with `kind` |
+| Print: unknown sale id | 1 | 404 "Sale Invoice not found" |
+| Print: receipts, payments | 2 | 404 at the time. Routes added later, see F-S7 |
+| No cookie: 15 list routes, 1 sale by id, POST sale, purchase bill, receipt | 19 | 401 "Unauthorized" each |
+| Cross-company: Demo sale, purchase bill and receipt ids under Sharma | 3 | 404 "Sale invoice not found", "Purchase bill not found", "Receipt not found" |
+| Non-member company: sale list and stock | 2 | 404 "Company not found" (by design) |
+| List parameters: `limit=0`, `limit=101`, `offset=-1` on 13 list endpoints | 39 | 400 "limit must be an integer from 1 to 100" or "offset must be an integer of 0 or more" each |
+| Default list (no parameters) on the same 13 endpoints | 13 | Returns data. Counts recorded in the transcript only |
+| Draft PATCH: purchase bill qty 1 to 2 | 1 | 200. Grand total 42 to 84 |
+| Draft PATCH: sale rate 100 to 120 | 1 | 200. Grand total 100 to 120 |
+| Draft PATCH: receipt amount 5 to 10 | 1 | 200 |
+| Posted PATCH: sale, purchase bill, receipt, credit note, debit note, payment | 6 | 400 "posted ... cannot be changed" each |
+| Unknown-field sweep: every POST and PATCH body in OpenAPI except `POST /companies` | 23 | 400 "unknown field bogusField" each. Covers all bodies except one |
+
+Finished after re-login (same day, 7:50 PM):
+
+| Area | Checks | Result |
+|---|---|---|
+| Company create with `bogusField` | 1 | 400 "unknown field bogusField". No company created. Completes the unknown-field sweep (all 24 bodies) |
+| Rate limit on `POST .../{id}/post` | 35 | Attempts 1 to 30 return 404 (unknown id). Attempts 31 to 35 return 429 "Too many requests". Limit is 30 per minute, as configured |
+| Session after the 429s | 1 | `/me` still 200. The post limit does not end the session |
+
+**Session ended during the pass.** About a minute after the 429s, the session cookie was rejected (`/me` returned 401), and the Swagger page now shows the Authorize button. The 429 limit was in effect when this happened. I can't tell from here whether the limiter or a session timeout ended the session. If the rate limiter ends sessions, that is a bug, so the coding agent should check. **Resolved:** the cause was access-token expiry with no refresh, not the limiter. See F-A1.
+
+## Concurrency test (Dec 2)
+
+Run on `TEST M3RT Company` (`fcf8dd2e-79ef-4725-8cbf-c31f097406fe`), not Demo. Question: when two posts take the same stock lot at the same time, does stock stay correct?
+
+- Setup: three new products, each with one lot of 10 pieces. For each product, two sale drafts of 7 pieces (14 needed, 10 on hand). Both drafts saved the same `lotId` on their line.
+- The two posts for each product were sent together from one browser (`Promise.all`).
+
+| Product | Post A | Post B | Stock after | Result |
+|---|---|---|---|---|
+| `TEST M5RC Soap 1` | 400 "not enough stock" | 200 `INV/2026-27/0001` | 3 | Pass |
+| `TEST M5RC Soap 2` | 200 `INV/2026-27/0002` | 400 "not enough stock" | 3 | Pass |
+| `TEST M5RC Soap 3` | 200 `INV/2026-27/0003` | 400 "not enough stock" | 3 | Pass |
+
+Result: in all three rounds exactly one post was accepted, the other was rejected, and stock ended at 3. It never went negative. The check that matters is in the code: the stock check runs after the lot lock, so a second post sees the first post's committed quantity.
+
+Limits of this test:
+- Overlap is not measured. The two requests were sent together, but I can't see the server's timing. The result is consistent with the posts being serialized by the lock, and it would have failed if both posts had succeeded or stock had gone negative.
+- Only one pattern was tested: two sales on one lot. Not tested: sale against credit note on the same lot (the deadlock path, C-2), two receipts on one sale against the same due, two payments on one bill, and document numbering under concurrency.
+- The rejected drafts stay as drafts with the lot saved on the line. That is the C-3 behaviour.
+
+## Open items for the coding agent
+
+### C-2: Deadlock and serialization errors return 500 (Fixed)
+
+- Fix: `src/common/database-conflict.filter.ts`, registered globally in `main.ts`, so it covers all seven document services and any future route. 409 tells the client the request can be sent again unchanged.
+- Test: `test/e2e/concurrency.test.ts` holds the stock lot in a separate database session, waits until the sale post is blocked on it, then locks the invoice the post already holds. Postgres aborts the post; the API returns 409, nothing is saved, and the retry posts.
+
+Original finding:
+
+- The sale post locks the customer's posted invoices, then the lots. A credit note post locks its invoice, then the lots. If two such flows interleave, Postgres aborts one with `40P01` (deadlock) or `40001` (serialization).
+- The sale service's `mapError` handles only validation codes. These fall through to a generic error, so the user sees 500 "Sale invoice save failed". No data is corrupted. The user sees an error and may retry blindly.
+- Suggested fix: map `40P01` and `40001` to 409 "try again", or retry the transaction once inside the service. The sale service was checked. The other six services have the same `mapError` function, which I did not read line by line.
+- Test to add: sale post and credit note post on the same lot at the same time.
+
+### C-3: A non-batch sale line keeps its lot from draft time (Fixed; re-test passes)
+
+- Decision (you, Dec 2): re-pick lots at post only when the invoice would be identical; otherwise ask the user to save the draft again.
+- Re-test steps from the coding agent, run on Dec 2 evening against `TEST M3RT Company` (`fcf8dd2e-79ef-4725-8cbf-c31f097406fe`). Products do not track batches but track expiry, so lots can differ by expiry. Each step is the value the API returned.
+
+| Scenario | Step | Expected | Result |
+|---|---|---|---|
+| A. Two lots at GST 12 (early 5 pcs, later 10 pcs) | Two drafts of 4 pcs | Both pick the early lot | Pass. Both drafts saved the early lot, grand 400 |
+| | Post 1 | 200 | Pass. 200, `INV/2026-27/0004` |
+| | Post 2 | 400 "save the draft again" (the tax figures change on a split, so the rule rejects it) | Pass. 400 "stock on a lot picked for this draft has changed and the other lots would change the GST or the total". The steps' original expected 200 was wrong, see C-4 |
+| | Save again, then post | 200 | Pass. Save 200, post 200, `INV/2026-27/0005`, grand 400 |
+| B. Early lot GST 12 (5 pcs), later lot GST 5 (10 pcs) | Post 2 | 400 "... save the draft again ...", still a draft | Pass. 400 with that message, draft status `draft` |
+| | Save again | Figures change | Pass. Taxable 375, CGST 12.51, SGST 12.49, grand 400 (unchanged). Lines split 1 at GST 12 + 3 at GST 5 |
+| | Post after save | 200 | Pass. 200, `INV/2026-27/0007`. Lots end at early 0, later 7 |
+| C. Single lot of 10 | Two drafts of 7, post 2 | 400 "not enough stock" | Pass. 400, and the lot stays at 3 |
+
+Not re-read: lot quantities for scenario A after its final post. The coding agent's automated suite, `test/e2e/concurrency.test.ts`, was not run or read for this re-test.
+
+Original decision context: the point of re-picking is to keep the invoice unchanged. Scenario B shows the rule working: the tax split changes and the user is asked to save again. Scenario A shows the rule working as intended: a paise change in the tax figures is caught, and the user re-saves before posting (see C-4).
+
+### C-4: Paise change from a split line rejects a post (Closed: working as intended)
+
+- Observed (scenario A): one draft of 4 pcs at 100 inclusive, GST 12, on a single lot. Re-pick split it into 1 pc (early lot) and 3 pcs (later lot), both at GST 12. Each line rounds to paise separately, so taxable value went from 357.14 to 357.15 and SGST from 21.43 to 21.42. CGST stayed at 21.43. The grand total stayed at 400.
+- The strict check compares taxable value, CGST, SGST, IGST, round-off and grand total, so it rejected the post with 400. Re-saving the draft fixed it (`INV/2026-27/0005`).
+- Decision (you, Dec 2): keep the strict rule. For inclusive GST retail, a change in tax figures is not acceptable even when the grand total stays the same. So the rejection is correct, and the paise change is shown to the user on re-save before posting.
+- Correction to the re-test steps: scenario A's expected result for the second post is 400 "save the draft again", not 200. The steps should be updated to match. The "would change the GST or the total" wording is accurate under this rule, because the tax figures do change.
+
+Original finding:
+
+- Observed: the draft saves a `lotId` on each line, so a second sale on the same product is tied to the same lot. When that lot runs out, the post fails with "not enough stock", even when another lot of the same product has stock.
+- Options: (a) re-allocate lots at post for products that don't track batches, so the sale uses whatever lots have stock; (b) keep the pin, and the user re-drafts after the failure. Option (a) is better for shops. This is a product choice, so I haven't decided it.
+
+### F-S7: Receipts and payments have no print route (Verified)
+
+- Observed: `GET /receipts/{id}/print` and `GET /payments/{id}/print` return 404. Sale, credit note, purchase bill and debit note have print routes.
+- Decision (you, 2026-12-01): add print routes for receipts and payments, so they can be used when needed.
+- Shipped: both routes return a voucher: `kind` (`receipt` or `payment`), `docNo`, `docDate`, `mode`, `amount`, `note`, `sourceDocNo`, `sourceDocDate`, `sourceGrandTotal` (the invoice or bill), `company`, and `party`. Company and party come from the invoice or bill snapshot, like the other prints. A draft returns 400 "Only a posted receipt can be printed" (or "Only a posted payment can be printed"). An unknown id returns 404.
+- Re-test (Dec 2, 2026, API restarted 3:42 PM): posted receipt `RCT/2026-27/0008` and posted payment `PAY/2026-27/0004` return 200 with all twelve fields. A draft receipt and a draft payment return 400. Unknown ids return 404.
+
+### F-A1: Session ends when the access token expires (Verified)
+
+- Cause: the auth service gives the access cookie the same lifetime as the access token (`maxAge = JWT_EXPIRES_IN`). When the token expires, the browser deletes the access cookie and sends only the refresh cookie. The API tried a refresh only when an expired access cookie arrived, so it never refreshed and returned 401. This is why the session ended twice during the gap pass. The rate limiter was not involved: it never touches cookies, and `/auth/verify` on the auth service has no rate limit.
+- Fix: a request with the refresh cookie and no access cookie now goes to `/auth/refresh-token`. The new access cookie is forwarded to the browser. New env `AUTH_REFRESH_COOKIE` (the auth service's `JWT_REFRESH_COOKIE_NAME`).
+- Re-test: after setting `AUTH_REFRESH_COOKIE` in `.env` and restarting the API, stay logged in past the access-token lifetime, then call `/me`. Expected 200, and a new access cookie appears in the browser.
+- Re-test (Dec 2, 2026, API restarted 3:42 PM, access-token lifetime 15 minutes per the user): `/me` returned 200 at T0 = 10:19:30 UTC. No calls were made for 16 minutes. `/me` returned 200 at T1 = 10:35:36 UTC, and an immediate second call also returned 200. The access token was issued at or before T0, so it had expired by T1. A 200 at T1 therefore means the refresh path ran. Verified.
+- Caveat: the browser does not expose the new access cookie to JavaScript, so the refresh itself is inferred from the 200, not seen directly.
+
+### Optional: company `stateCode: null` message (Open, minor)
+
+- The company returns "stateCode must be a 2-digit GST state code" for `stateCode: null`. A customer with a GSTIN returns "stateCode is required when gstin is set". Both reject the request. Align the wording if you want.
+
+## Staff
+
+**Result:** staff records and the staff pick on sale invoices behave as the requirements say, with one contract mismatch (S-1). Tested Dec 4, 2026 on `TEST M3RT Company` (`fcf8dd2e-79ef-4725-8cbf-c31f097406fe`), not Demo.
+
+**Setup fix before testing:** every staff route returned 500 "Internal server error" because the `staff` table did not exist. The API log said `relation "staff" does not exist`. Migration `db/migrations/007_staff.sql` was in the repo but not applied. Applied with `npm run db:migrate` (output: `applied 007_staff.sql`). It only adds the table, two nullable columns on `sale_invoices` and their constraint, an index, and a company-check trigger. It changes no existing rows. The dev API was also down at the start of this run; restarted with `npm run start:dev`.
+
+### Staff records
+
+| # | Check | Expected | Result | Actual |
+|---|---|---|---|---|
+| S1 | POST `name` and `phone` | 201, active | Pass | 201, `isActive: true` |
+| S2 | POST duplicate active name | 409 | Pass | 409 "An active staff member with this name already exists" |
+| S3 | POST same name, different case | 409 (case-insensitive) | Pass | 409, same message |
+| S4 | POST empty name | 400 | Pass | 400 "name is required" |
+| S5 | POST without name | 400 | Pass | 400 "name is required" |
+| S6 | POST unknown field | 400 | Pass | 400 "unknown field bogusField" |
+| S7 | POST with `isActive: false` | 201 inactive (per Swagger) | Pass (after S-1 fix) | 201, `isActive: false` |
+| S8 | POST active name that an inactive record used | 201 | Pass | 201 |
+| L1 | GET list | 200 | Pass | 200 |
+| L2 | `?isActive=true` | active only | Pass | Only active records |
+| L3 | `?isActive=maybe` | 400 | Pass | 400 "isActive must be true or false" |
+| L4 | `?search=` | 200 | Pass | 200 |
+| L5 / L6 | `limit=0` and `limit=101` | 400 | Pass | 400 "limit must be an integer from 1 to 100" |
+| G1 | GET by id | 200 | Pass | 200 |
+| G2 | GET invalid id | 400 | Pass | 400 "Invalid staff id" |
+| G3 | GET unknown id | 404 | Pass | 404 "Staff not found" |
+| G4 | No cookie | 401 | Pass | 401 |
+| P1 | PATCH rename | 200 | Pass | 200 |
+| P2 | PATCH unknown field | 400 | Pass | 400 "unknown field bogus" |
+| P3 | PATCH empty body | 400 | Pass | 400 "No fields to update" |
+| P4 | PATCH inactive record onto an active name | 409 | Pass | 409 "An active staff member with this name already exists" |
+| P5 | PATCH `isActive: false` | 200 | Pass | 200 |
+| P6 | PATCH `isActive: "no"` | 400 | Pass | 400 "isActive must be true or false" |
+| P7 | Rename a record to the name of an inactive one | 200 | Pass | 200 |
+| D1 | DELETE | No route | Pass | 404 "Cannot DELETE" (no delete route) |
+
+### Staff on sale invoices
+
+| # | Check | Expected | Result | Actual |
+|---|---|---|---|---|
+| T1 | Draft with active staff | 201, staff set | Pass | 201, `staffName` "TEST M7ST Asha Rao" |
+| T2 | Draft with inactive staff | 400 | Pass | 400 "staff member is inactive; pick another or clear the staff" |
+| T3 | Draft with a UUID that is not in this shop | 404 or 400 | Pass (400) | 400 "staff must be a staff member of this shop". Cross-shop staff tested, see Cross-shop staff below |
+| T4 | Draft with `staffId: "abc"` | 400 | Pass | 400 "staffId must be an id" |
+| T5 | PATCH draft to inactive staff | 400 | Pass | 400, same message |
+| T6 | PATCH draft to another active staff member | 200 | Pass | 200 |
+| T7 | PATCH draft `staffId: null` | 200, cleared | Pass | 200, `staffId: null` |
+| T8 | PATCH draft set staff again | 200 | Pass | 200 |
+| T9 | Post draft with staff | 200, name copied | Pass | 200 `INV/2026-27/0009`, `staffName` "TEST M7ST Asha Rao" |
+| T10 | Rename staff after posting | Posted invoice keeps old name | Pass | Still "TEST M7ST Asha Rao" |
+| T11 | PATCH posted invoice staff | 400 | Pass | 400 "posted sale invoice cannot be changed" |
+| T12 | Deactivate staff after posting | Posted invoice keeps staff | Pass | Still on `INV/2026-27/0009` |
+| T13 | Post draft whose staff was deactivated after the draft | 400, pick another or clear | Pass | 400 "staff member is inactive; pick another or clear the staff" |
+| T14 | Clear staff, then post | 200, no staff name | Pass | 200 `INV/2026-27/0010`, `staffName: null` |
+| F1 | `?staffId=` on sale list | Includes the posted invoice | Pass | Count 1, includes `INV/2026-27/0009` |
+| F2 | `?staffId=abc` | 400 | Pass | 400 "staffId must be an id" |
+| F3 | `?staffId=` unknown UUID | 200 empty | Pass | 200, empty |
+
+Staff and invoice rules checked here: draft pick only for active staff, post refused after deactivation, name copied at post, rename and deactivation do not change posted invoices, no retagging after post.
+
+### Cross-shop staff (Dec 4)
+
+Second test shop created under the same owner account, so no Demo or Sharma data was touched: `TEST M8XS Shop2` (`91127f37-c0cb-49e1-ad4e-5d4d1e520cb8`, GSTIN `27AABCX1234M1Z7`, state 27). Its staff `TEST M8XS Other` (`abd85239-8185-49b6-b97e-5672fe9d0fba`).
+
+| # | Check | Expected | Result | Actual |
+|---|---|---|---|---|
+| X1 | Set a staff member of Shop2 on a draft in `TEST M3RT Company` (PATCH) | 400 | Pass | 400 "staff must be a staff member of this shop" |
+| X2 | Create a draft in `TEST M3RT Company` with a Shop2 staff member | 400 | Pass | 400, same message |
+| X3 | Create a draft in Shop2 with an active `TEST M3RT Company` staff member | 400 | Pass | 400, same message |
+| X4 | `GET ?staffId=` on sales in `TEST M3RT Company` with a Shop2 staff ID | Empty list | Pass | 200, count 0 |
+| X5 | `GET /staff/{id}` of a Shop2 staff member through `TEST M3RT Company` | 404 | Pass | 404 "Staff not found" |
+
+Leftover from this run: a draft in `TEST M3RT Company` created with no staff (`45b97df9-7de3-4bc1-9489-2c6a29f938a2`). The rejected staff picks left nothing behind. The staff member `TEST M8XS Inactive Create` (created with `isActive: false` for the S-1 re-test) is in `TEST M3RT Company`.
+
+### Findings
+
+**S-1: Staff create schema lists `isActive`, but the route rejected it (Fixed, re-tested Dec 4)**
+
+- Observed: the Swagger create body shows `name`, `phone`, and `isActive`. `POST /staff` with `isActive: false` returns 400 "unknown field isActive". The route accepts only `name` and `phone`.
+- The requirements don't say whether a staff member can be created inactive. The route and the Swagger schema disagree.
+- Fix (coding agent): `POST /staff` accepts `isActive`, and the create path reads it. Re-test S7: 201 with `isActive: false`.
+
+### Records from this run
+
+- Staff: `TEST M7ST Asha Rao` (`1c53738f-0fa6-4db6-9807-89905250cf17`, deactivated), `TEST M7ST Ravi` (`3e63828e-7270-4cd5-9c78-c2d5e9454773`, deactivated), `TEST M7ST Meera` (`027936cf-f1b2-4bd2-bbee-fa94947f8561`, inactive). One active record named `TEST M7ST Meera` was created as `TEST M7ST Conf` and renamed. Its ID was not recorded.
+- Sales on `TEST M3RT Company`, customer `TEST M5RC Cust`, product `TEST M5RC Soap 2` (2 pieces): `INV/2026-27/0009` (staff `TEST M7ST Asha Rao`, kept after rename and deactivation) and `INV/2026-27/0010` (staff cleared after the deactivation refusal).
+
+## Client readiness (backend)
+
+Checked on Dec 2, 2026 against the API restarted at 3:42 PM. These map to the "Rate limits", "API" and "Done when" sections of `v1-steps.md`.
+
+| Requirement | Check | Result |
+|---|---|---|
+| CORS with credentials for the client origin | `OPTIONS` from `http://localhost:5173` | 204. `Access-Control-Allow-Origin: http://localhost:5173`, `Allow-Credentials: true` |
+| CORS refuses other origins | `GET /health` from `http://evil.example` | No `Access-Control-Allow-Origin` header |
+| No session: 60 requests a minute per IP | 70 requests with no cookie, one minute | 58 × 401, then 429 from the 59th. The two CORS requests in the same minute counted toward the 60 |
+| A request with a session from an IP over the no-session limit gets 429 before auth | `GET /me` with the session cookie, same minute | 429 "Too many requests" |
+| Signed in: 300 requests a minute per user | Gap pass, Dec 1 | 429 once exceeded |
+| Post routes: 30 a minute per user | 35 posts to `/sale-invoices/{id}/post` | Attempts 1 to 30 pass the limit (404, unknown id). Attempts 31 to 35 return 429 |
+| Print for receipts and payments (F-S7) | See F-S7 | 200 with all fields, draft 400, unknown 404 |
+| Cash customer cannot leave a due | Sales section: cash sale must be fully paid | 400 "cash customer sale must be fully paid" |
+| Posted purchase increases a lot; posted sale decreases it; receipt and payment change only the due; credit and debit notes move stock only when qty is above 0 | Stock reconciliation, receipt and payment balances, credit and debit note checks | Verified |
+| Sale charges the lot's GST percent unless the line overrides it | Dec 2: opening lot of Paracetamol at GST 5 (product default 12), batch `TST-GST5-DEC26`, sold by `lotId` with no GST override. Sale line `gstPercent` 5, grand 50 (`INV/2026-27/0018`). A non-batch product rejects `lotId` with "this product allocates a lot automatically" (Sanitizer, 400). Line override `gstPercent: 0` gave 0% against the control's 5% (drafts deleted) | Verified |
+| Session survives access-token expiry (F-A1) | See F-A1: `/me` 200 at 10:35:36 UTC, 16 minutes after the last call (15-minute lifetime) | Verified |
+| Uninvited Mahiruho user can sign in, create a shop as owner, and post in it | Dec 2: `tanmoy.duke@gmail.com` (not a member of any company) signed in. `GET /companies` returned `[]`. `POST /companies` returned 201 with `role: "owner"` (`TEST M4UN Shop`). Product 201, opening stock draft 201, post 200 (`OS/2026-27/0001`), stock row shows 5 on hand. `GET` on Demo Medical Store returned 404 "Company not found" (by design) | Verified |
+
+## Next steps
+
+1. Backend is ready for the client. Every "Done when" item in `v1-steps.md` now has evidence in this report; the line GST override was the last gap, checked on Dec 2. Not explicitly tested: supplier credit applied on a later purchase (an API step, not a Done-when item). The cash customer on `TEST M4UN Shop` was not checked either. Checked from the main account (`gaurav.singh@mahiruho.com`) on Dec 2: `GET /companies/{TEST M4UN Shop}` and its stock return 404 "Company not found". Demo returns 200. The main account's company list is Demo, Sharma and `TEST M3RT Company`, with no M4UN shop.
+2. The Swagger UI "Schema" tab was checked by the coding agent, not by me. I checked the schemas in `docs-json` (all 24 bodies).

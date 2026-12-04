@@ -1,0 +1,145 @@
+# mretail v1 requirements
+
+A company is one shop and one GSTIN. A user may own more than one shop. Source of truth for behaviour. Database: `v1-db.md`. Build order and stack: `v1-steps.md`.
+
+## Product
+
+- Type is `physical` or `service`.
+- Fields: name, SKU, base unit, default HSN, default GST %.
+- GST slabs: 0, 5, 12, 18, 28.
+- HSN is required on every product: HSN for goods, SAC for services, 4, 6, or 8 digits. An HSN override on an opening-stock or purchase line follows the same rule and cannot be blank.
+- Physical product flags: track batch, track expiry. Each flag is independent.
+- Batch number is required only when the product tracks batches. Expiry is required only when it tracks expiry.
+- Service: no batch, no expiry, no stock. GST % comes from the product default.
+- Once a product is used on a document, its type and base unit are fixed, and batch or expiry tracking cannot be turned on.
+
+## Units
+
+- `piece`, `kg`, and `ltr` are base units, created with the shop. Factor is 1.
+- A derived unit belongs to one base unit and has a factor. `12 piece box` means 12 of `piece`.
+- A product has one base unit. A line may use that base unit or one of its derived units.
+- The line stores the unit, the quantity typed, and the factor. Stock moves by quantity × factor.
+
+## Stock lot
+
+Physical stock is held in lots, in the product base unit. On-hand of a product is the sum of its lot quantities.
+
+A lot is created by a purchase line or by an opening-stock entry. A lot stores: product, batch number, expiry, qty on hand, cost, HSN, GST %.
+
+- Same batch number bought twice stays two lots when cost, GST %, or expiry differ. Lots are never merged.
+- Opening stock is a hand-entered lot with the same fields. It has no supplier and no payable.
+- Sale never drives stock negative. Purchase return never drives a lot negative.
+- Batch-tracked product: the user picks the lot. The screen suggests the nearest expiry.
+- Product that does not track batches: the system allocates by nearest expiry, then oldest lot. Qty that spans lots becomes one invoice line per lot.
+- A lot whose expiry is before the invoice date is never sold. Allocation skips it, a picked expired lot is rejected, and post checks again.
+
+## Parties
+
+- Supplier: name, phone, address, state, GSTIN.
+- Customer: same fields. GSTIN is optional.
+- A GSTIN must have a valid check character, needs a state, and its first two digits must equal the state code. This applies to suppliers, customers, and the company, on create and on edit.
+- Walk-in sale uses a built-in cash customer and must be fully paid. A credit sale needs a named customer.
+- The cash customer stays active and never has a GSTIN or state, so walk-in sales stay intra-state. Its name, phone, and address can be edited; posted invoices keep their own copy.
+- A counter exchange is a walk-in sale paid partly with credit from a same-day credit note on the cash customer. Receipts plus that credit must equal the total.
+- Missing customer state means intra-state, same as the shop.
+
+## Staff
+
+- A staff member is a record in the shop (name, phone, active), not a login. Active names are unique in the shop.
+- A sale invoice can carry one staff member (optional). It is set, changed, or cleared on the draft only, and only an active staff member can be picked.
+- Post refuses a draft whose staff member has been deactivated since; the user picks another or clears it. Post copies the staff name onto the invoice, so a later rename does not change posted invoices.
+- A deactivated staff member stays on the invoices already posted. Staff are never deleted.
+- v1 has no retagging after post. If it is added later, each change goes into an append-only history (invoice, old staff, new staff, who, when, reason), so any change can be traced and undone by a new change.
+
+## Company
+
+Legal name, address, state, GSTIN. State compared with the customer state chooses the tax split. Invoice number series and the default tax mode live on the shop.
+
+- A signed-in user with no shop creates one and becomes its owner.
+- The same user can create another shop. Each request names the shop, and the user must be a member of it.
+- v1 writes one role, `owner`. Joining someone else's shop, and any other role, come later. The membership row already stores the role.
+
+## Authentication
+
+Mahiruho centralized auth (MCS). This app does not collect passwords and does not run its own login.
+
+- The browser sends the user to Auth UI with `?redirect=` set to an absolute URL on this app.
+- The session is the Mirai cookie on the shared parent domain. The API confirms it with `POST /auth/verify` and the access-cookie value. A 403 `TOKEN_EXPIRED` refreshes that cookie once.
+- A Firebase ID token is not a session. This app does not verify Mirai JWTs locally.
+- The auth `user_id` is the only user key stored here. Display name and email are copied from auth when a user first acts.
+- There is no invite list. The first authenticated request creates the local user row. Shop access is the membership. Every posted document stores that `user_id`.
+
+## Documents
+
+Posted documents are immutable. A draft can be edited and deleted. Stock and balances move only on post. A posted document is reversed by a credit note or a debit note, not by editing. Each posted document stores the auth `user_id` of who posted it.
+
+- A draft may be saved without lines. Post rejects a document with no lines.
+- Rules that can be checked on the draft alone are checked at draft save and again at post: amount over the due, batch and expiry on tracked products, return qty and value caps. Post re-checks because other documents may have posted in between.
+- A request body with a field the API does not know is rejected, so a misspelt field is never silently dropped.
+
+| Document | Balance | Stock | GST |
+|---|---|---|---|
+| Sale invoice | Customer owes the unpaid part | Lot qty down | Output tax |
+| Receipt | Customer pays one sale invoice | None | None |
+| Credit note | Cuts what the customer owes | Lot qty up only when goods come back | Output tax down |
+| Purchase bill | Shop owes the unpaid part | New lot | Input tax stored on the lot |
+| Payment | Shop pays one purchase bill | None | None |
+| Debit note | Cuts what the shop owes | That lot qty down | Input tax down |
+
+- A credit sale is a sale invoice with a balance left. Receipts settle it, one or many.
+- An invoice can be part-paid at the counter. The rest stays on credit.
+- Receipt amount cannot exceed the remaining due on that invoice. Same rule for a payment against a purchase bill.
+- Receipt and payment never change stock or GST.
+
+### Sale invoice
+
+- One document for the counter and for wholesale. `sale type` is `retail` or `wholesale`.
+- Retail defaults to GST inclusive. Wholesale defaults to GST exclusive. The user can switch the mode on that invoice before posting.
+- Each line stores product, lot (physical only), qty, rate, line discount amount, HSN, GST %.
+- Selling price is entered on the line. It is not copied from the lot cost.
+- GST % is copied from the lot. The user may override it on the line. A service line uses the product default and may be overridden.
+- HSN is copied from the lot for goods, and from the product for a service.
+- Lots for a product that does not track batches are picked when the draft is saved. If another sale uses up a picked lot before this one posts, post moves the missing quantity to other lots only when HSN, GST %, tax split, and total stay the same. Otherwise post asks the user to save the draft again, which re-picks lots and shows the new figures.
+
+### Purchase bill
+
+- Each line creates its own lot and records the GST % charged on that bill.
+- The bill can be part-paid. The rest stays payable.
+
+### Credit note and debit note
+
+- A credit note points at one original sale line. Batch, expiry, HSN, rate, and GST % come from that line.
+- Returned qty cannot exceed the qty of that line still out with the customer.
+- A debit note points at one original purchase line and its lot.
+- Returned qty cannot exceed the qty still on that lot.
+- The same document covers a goods return and a price or tax cut. A price cut has qty 0, so stock does not move. Only a price cut carries an `amount`; a return is valued from the original line.
+- Returns and price cuts on one original line together cannot exceed that line's value.
+- A return of a free (rate 0) line moves stock at zero value. A price cut must carry value.
+- A return after the invoice was fully paid leaves a credit on the customer (or supplier). That credit is adjusted on a later invoice. There is no cash-refund document in v1.
+
+## Tax math
+
+Line discount is an amount, taken off before tax. Round-off is on the invoice total, to the nearest rupee.
+
+- Exclusive: taxable = qty × rate − discount. Tax = taxable × GST %.
+- Inclusive: gross = qty × rate − discount. Taxable = gross / (1 + GST %). Tax = gross − taxable.
+- Intra-state: CGST and SGST are each half of the tax.
+- Inter-state: IGST is the full tax.
+
+## Balances
+
+- Customer = posted sale invoices − receipts − credit notes.
+- Supplier = posted purchase bills − payments − debit notes.
+
+## Screens in v1
+
+- Products, customers, suppliers, staff, company settings.
+- Purchase bill, payment, debit note.
+- Sale invoice, receipt, credit note.
+- Stock by product and by lot.
+- Customer balance and the documents behind it. Supplier balance the same way.
+- Print for sale invoice, credit note, purchase bill, and debit note. Print shows GSTIN, HSN, taxable value, and CGST, SGST, or IGST.
+
+## Outside v1
+
+E-invoice, e-way bill, cess, serial numbers, multi-warehouse, joining a company, roles other than owner, accounts ledger, purchase of services, cash refund, barcode, local passwords.
