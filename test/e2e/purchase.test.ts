@@ -184,6 +184,23 @@ describe("purchase bill", () => {
       /batch number is required/,
     );
   });
+
+  test("a line that expires before the bill date is refused at draft save and when the date moves", async () => {
+    const user = newUser();
+    const shop = await createShop(user);
+    const supplier = await createParty(user, shop, "suppliers");
+    const product = await createProduct(user, shop, { name: "Cough Syrup", trackExpiry: true });
+    const line = (expiryDate: string) => ({ productId: product.id, unitId: shop.piece, qty: 1, rate: 100, expiryDate });
+
+    expectError(
+      await user.post(`${shop.path}/purchase-bills`, { supplierId: supplier.id, docDate: DAY, lines: [line("2026-12-31"), line("2026-11-29")] }),
+      400,
+      /lines\[1\] \(Cough Syrup\): expiry date is before the bill date/,
+    );
+    const draft = expectStatus(await user.post(`${shop.path}/purchase-bills`, { supplierId: supplier.id, docDate: DAY, lines: [line(DAY)] }), 201);
+    expectError(await user.patch(`${shop.path}/purchase-bills/${draft.id}`, { docDate: "2026-12-01" }), 400, /expiry date is before the bill date/);
+    expectStatus(await user.post(`${shop.path}/purchase-bills/${draft.id}/post`), 200);
+  });
 });
 
 describe("debit note", () => {

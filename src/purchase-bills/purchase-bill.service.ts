@@ -4,6 +4,8 @@ import { knownFields } from "../common/body";
 import { hsnValue } from "../common/gst";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
+import { takeNumbers } from "../common/series";
+import { addDateRange, likePattern } from "../common/query";
 
 type LineInput = {
   productId: string;
@@ -114,14 +116,28 @@ export class PurchaseBillService {
       values.push(input.status);
       where.push(`b.status = $${values.length}`);
     }
+    if (input.supplierId !== undefined && input.supplierId !== "") {
+      values.push(uuidField(input.supplierId, "supplierId"));
+      where.push(`b.supplier_id = $${values.length}`);
+    }
+    if (typeof input.search === "string" && input.search.trim() !== "") {
+      values.push(likePattern(input.search.trim()));
+      where.push(`(b.doc_no ILIKE $${values.length} ESCAPE '\\' OR COALESCE(b.supplier_name, s.name) ILIKE $${values.length} ESCAPE '\\')`);
+    }
+    addDateRange(where, values, input, "b.doc_date");
     const filter = where.join(" AND ");
     const count = await this.database.pool.query<{ total: string }>(
-      `SELECT count(*)::text AS total FROM purchase_bills b WHERE ${filter}`,
+      `SELECT count(*)::text AS total FROM purchase_bills b JOIN suppliers s ON s.id = b.supplier_id WHERE ${filter}`,
       values,
     );
     values.push(limit, offset);
     const result = await this.database.pool.query(
-      `SELECT b.id, b.status, b.doc_no, b.doc_date, b.grand_total, b.supplier_id, s.name AS supplier_name
+      `SELECT b.id, b.status, b.doc_no, b.doc_date, b.grand_total, b.supply_type, b.supplier_id,
+         COALESCE(b.supplier_name, s.name) AS supplier_name,
+         CASE WHEN b.status = 'posted' THEN GREATEST(0, b.grand_total
+           - COALESCE((SELECT SUM(amount) FROM payments p WHERE p.purchase_bill_id = b.id AND p.status = 'posted'), 0)
+           - COALESCE((SELECT SUM(grand_total) FROM debit_notes d WHERE d.purchase_bill_id = b.id AND d.status = 'posted'), 0)
+           - COALESCE((SELECT SUM(amount) FROM purchase_credit_applications a WHERE a.purchase_bill_id = b.id), 0)) END AS due
        FROM purchase_bills b
        JOIN suppliers s ON s.id = b.supplier_id
        WHERE ${filter}
@@ -136,6 +152,8 @@ export class PurchaseBillService {
         docNo: row.doc_no as string | null,
         docDate: day(row.doc_date),
         grandTotal: Number(row.grand_total),
+        supplyType: (row.supply_type as "intra" | "inter" | null) ?? null,
+        due: row.due === null ? null : Number(row.due),
         supplierId: row.supplier_id as string,
         supplierName: row.supplier_name as string,
       })),
@@ -171,6 +189,7 @@ export class PurchaseBillService {
       );
       await insertLines(client, companyId, inserted.rows[0].id, lines);
       await insertPayments(client, companyId, inserted.rows[0].id, userId, docDate, payments);
+      await assertNotExpired(client, inserted.rows[0].id);
       await recalculate(client, inserted.rows[0].id);
       await client.query("COMMIT");
       return this.hydrate(companyId, inserted.rows[0].id);
@@ -217,6 +236,7 @@ export class PurchaseBillService {
       }
       const touched = ["supplierId", "docDate", "taxMode", "note", "creditToApply", "lines", "payments"].some((key) => key in input);
       if (!touched) throw new BadRequestException("No fields to update");
+      await assertNotExpired(client, id);
       await recalculate(client, id);
       await client.query("UPDATE purchase_bills SET updated_at = now() WHERE id = $1", [id]);
       await client.query("COMMIT");
@@ -267,6 +287,7 @@ export class PurchaseBillService {
         if (line.track_expiry && !line.expiry_date) throw new BadRequestException("expiry date is required");
       }
       await assertSupplier(client, companyId, header.supplier_id);
+      await assertNotExpired(client, id);
       await recalculate(client, id);
       const due = await client.query<{ over: boolean; credit: string; supplier_id: string }>(
         `SELECT
@@ -296,7 +317,7 @@ export class PurchaseBillService {
         byYear.set(fy, [...(byYear.get(fy) ?? []), payment.id]);
       }
       for (const [fy, ids] of byYear) {
-        const numbers = await takeNumbers(client, companyId, "payment", "PAY", fy, ids.length);
+        const numbers = await takeNumbers(client, companyId, "payment", fy, ids.length);
         for (const [index, paymentId] of ids.entries()) {
           await client.query(
             `UPDATE payments
@@ -324,7 +345,7 @@ export class PurchaseBillService {
         );
       }
       const billFy = financialYear(day(header.doc_date));
-      const [docNo] = await takeNumbers(client, companyId, "purchase_bill", "PB", billFy, 1);
+      const [docNo] = await takeNumbers(client, companyId, "purchase_bill", billFy, 1);
       await client.query(
         `UPDATE purchase_bills b
          SET status = 'posted', doc_no = $2, fy = $3,
@@ -479,27 +500,6 @@ async function unappliedCredit(client: PoolClient, companyId: string, supplierId
   return Number(result.rows[0].available);
 }
 
-async function takeNumbers(client: PoolClient, companyId: string, docType: string, prefix: string, fy: string, count: number): Promise<string[]> {
-  await client.query(
-    `INSERT INTO document_series (company_id, doc_type, fy, prefix)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (company_id, doc_type, fy) DO NOTHING`,
-    [companyId, docType, fy, prefix],
-  );
-  const series = await client.query<{ next_number: number }>(
-    `SELECT next_number FROM document_series
-     WHERE company_id = $1 AND doc_type = $2 AND fy = $3
-     FOR UPDATE`,
-    [companyId, docType, fy],
-  );
-  await client.query(
-    `UPDATE document_series SET next_number = next_number + $4
-     WHERE company_id = $1 AND doc_type = $2 AND fy = $3`,
-    [companyId, docType, fy, count],
-  );
-  return Array.from({ length: count }, (_, index) => `${prefix}/${fy}/${String(series.rows[0].next_number + index).padStart(4, "0")}`);
-}
-
 async function assertSupplier(client: PoolClient, companyId: string, supplierId: string): Promise<void> {
   const result = await client.query<{ is_active: boolean }>(
     "SELECT is_active FROM suppliers WHERE id = $1 AND company_id = $2",
@@ -507,6 +507,21 @@ async function assertSupplier(client: PoolClient, companyId: string, supplierId:
   );
   if (!result.rows[0] || !result.rows[0].is_active) {
     throw new BadRequestException("supplier must be an active supplier of this shop");
+  }
+}
+
+async function assertNotExpired(client: PoolClient, billId: string): Promise<void> {
+  const result = await client.query<{ sort_order: number; product_name: string }>(
+    `SELECT l.sort_order, l.product_name
+     FROM purchase_lines l JOIN purchase_bills b ON b.id = l.purchase_bill_id
+     WHERE b.id = $1 AND l.expiry_date < b.doc_date
+     ORDER BY l.sort_order
+     LIMIT 1`,
+    [billId],
+  );
+  const line = result.rows[0];
+  if (line) {
+    throw new BadRequestException(`lines[${line.sort_order}] (${line.product_name}): expiry date is before the bill date; expired stock cannot be bought`);
   }
 }
 

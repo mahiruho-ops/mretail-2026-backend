@@ -55,6 +55,8 @@ A lot is created by a purchase line or by an opening-stock entry. A lot stores: 
 
 Legal name, address, state, GSTIN. State compared with the customer state chooses the tax split. Invoice number series and the default tax mode live on the shop.
 
+- Document numbers are `PREFIX/FY/0001`. The owner can change a type's prefix for a financial year until the first document of that type posts in that year. A new year keeps the last prefix.
+
 - A signed-in user with no shop creates one and becomes its owner.
 - The same user can create another shop. Each request names the shop, and the user must be a member of it.
 - v1 writes one role, `owner`. Joining someone else's shop, and any other role, come later. The membership row already stores the role.
@@ -104,6 +106,7 @@ Posted documents are immutable. A draft can be edited and deleted. Stock and bal
 ### Purchase bill
 
 - Each line creates its own lot and records the GST % charged on that bill.
+- A line cannot expire before the bill date; expired stock is not bought. Opening stock may record expired stock already in the shop.
 - The bill can be part-paid. The rest stays payable.
 
 ### Credit note and debit note

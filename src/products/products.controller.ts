@@ -29,8 +29,9 @@ export class ProductsController {
     @Req() request: { user: AuthUser },
     @Param("companyId") companyId: string,
     @Param("id") id: string,
+    @Query() query: unknown,
   ) {
-    return this.products.get(request.user.id, companyId, id);
+    return this.products.get(request.user.id, companyId, id, query);
   }
 
   @Patch(":id")

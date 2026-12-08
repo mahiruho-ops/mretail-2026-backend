@@ -4,6 +4,7 @@ import { knownFields } from "../common/body";
 import { hsnValue } from "../common/gst";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
+import { takeNumbers } from "../common/series";
 
 export type OpeningLine = {
   id: string;
@@ -232,19 +233,7 @@ export class OpeningStockService {
         if (product.track_expiry && !product.expiry_date) throw new BadRequestException("expiry date is required");
       }
       const fy = financialYear(day(header.doc_date));
-      await client.query(
-        `INSERT INTO document_series (company_id, doc_type, fy, prefix)
-         VALUES ($1, 'opening_stock', $2, 'OS')
-         ON CONFLICT (company_id, doc_type, fy) DO NOTHING`,
-        [companyId, fy],
-      );
-      const series = await client.query<{ next_number: number }>(
-        `SELECT next_number FROM document_series
-         WHERE company_id = $1 AND doc_type = 'opening_stock' AND fy = $2
-         FOR UPDATE`,
-        [companyId, fy],
-      );
-      const docNo = `OS/${fy}/${String(series.rows[0].next_number).padStart(4, "0")}`;
+      const [docNo] = await takeNumbers(client, companyId, "opening_stock", fy, 1);
       await client.query(
         `INSERT INTO stock_lots (
            company_id, product_id, opening_stock_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, hsn, gst_percent
@@ -258,11 +247,6 @@ export class OpeningStockService {
          SET status = 'posted', doc_no = $2, fy = $3, posted_by = $4, posted_at = now(), updated_at = now()
          WHERE id = $1 RETURNING *`,
         [id, docNo, fy, userId],
-      );
-      await client.query(
-        `UPDATE document_series SET next_number = next_number + 1
-         WHERE company_id = $1 AND doc_type = 'opening_stock' AND fy = $2`,
-        [companyId, fy],
       );
       await client.query("COMMIT");
       return this.hydrate(posted.rows[0]);

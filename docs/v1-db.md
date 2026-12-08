@@ -148,7 +148,9 @@ No delete. A deactivated row stays on the sale invoices that reference it.
 | prefix | text | Not null. |
 | next_number | integer | Not null, default 1. |
 
-Unique `(company_id, doc_type, fy)`. The post transaction locks the row and assigns `{prefix}/{fy}/{next_number}` padded to 4 digits, then increments. The FY row is inserted in that same transaction if it is missing.
+Unique `(company_id, doc_type, fy)`. The post transaction locks the row and assigns `{prefix}/{fy}/{next_number}` padded to 4 digits, then increments. The FY row is inserted in that same transaction if it is missing, with the prefix of the latest earlier FY row for that type, or the default (`OS`, `PB`, `PAY`, `DN`, `INV`, `RCT`, `CN`).
+
+The owner can set `prefix` for a type and FY while `next_number` is 1: 1 to 3 letters, digits, or hyphens, in capitals, so the number stays within the 16 characters GST allows. Two types cannot share a prefix in one FY.
 
 Default prefixes: `OS`, `PB`, `PAY`, `DN`, `INV`, `RCT`, `CN`.
 

@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import { knownFields } from "../common/body";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
+import { takeNumbers } from "../common/series";
 
 const dueSql = `GREATEST(
   0,
@@ -158,7 +159,7 @@ export class ReceiptService {
       await lockPostedInvoice(client, companyId, receipt.sale_invoice_id);
       await assertWithinDue(client, id);
       const fy = financialYear(day(receipt.doc_date));
-      const [docNo] = await takeNumbers(client, companyId, "receipt", "RCT", fy, 1);
+      const [docNo] = await takeNumbers(client, companyId, "receipt", fy, 1);
       await client.query(
         `UPDATE receipts SET status = 'posted', doc_no = $2, fy = $3, posted_by = $4, posted_at = now() WHERE id = $1`,
         [id, docNo, fy, userId],
@@ -218,23 +219,6 @@ async function lockDraft(client: PoolClient, companyId: string, id: string): Pro
   if (!result.rows[0]) throw new NotFoundException("Receipt not found");
   if (result.rows[0].status !== "draft") throw new BadRequestException("posted receipt cannot be changed");
   return result.rows[0];
-}
-
-async function takeNumbers(client: PoolClient, companyId: string, docType: string, prefix: string, fy: string, count: number): Promise<string[]> {
-  await client.query(
-    `INSERT INTO document_series (company_id, doc_type, fy, prefix) VALUES ($1, $2, $3, $4)
-     ON CONFLICT (company_id, doc_type, fy) DO NOTHING`,
-    [companyId, docType, fy, prefix],
-  );
-  const series = await client.query<{ next_number: number }>(
-    "SELECT next_number FROM document_series WHERE company_id = $1 AND doc_type = $2 AND fy = $3 FOR UPDATE",
-    [companyId, docType, fy],
-  );
-  await client.query(
-    "UPDATE document_series SET next_number = next_number + $4 WHERE company_id = $1 AND doc_type = $2 AND fy = $3",
-    [companyId, docType, fy, count],
-  );
-  return Array.from({ length: count }, (_, index) => `${prefix}/${fy}/${String(series.rows[0].next_number + index).padStart(4, "0")}`);
 }
 
 function toReceipt(row: Record<string, unknown>): Receipt {

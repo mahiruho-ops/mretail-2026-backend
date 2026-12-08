@@ -3,6 +3,8 @@ import type { PoolClient } from "pg";
 import { knownFields } from "../common/body";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
+import { takeNumbers } from "../common/series";
+import { addDateRange, likePattern } from "../common/query";
 
 type RequestLine = {
   productId: string;
@@ -110,15 +112,28 @@ export class SaleService {
       values.push(uuidField(input.staffId, "staffId"));
       where.push(`i.staff_id = $${values.length}`);
     }
+    if (input.saleType !== undefined && input.saleType !== "") {
+      values.push(saleTypeOf(input.saleType));
+      where.push(`i.sale_type = $${values.length}`);
+    }
+    if (typeof input.search === "string" && input.search.trim() !== "") {
+      values.push(likePattern(input.search.trim()));
+      where.push(`(i.doc_no ILIKE $${values.length} ESCAPE '\\' OR COALESCE(i.customer_name, c.name) ILIKE $${values.length} ESCAPE '\\')`);
+    }
+    addDateRange(where, values, input, "i.doc_date");
     const filter = where.join(" AND ");
     const count = await this.database.pool.query<{ total: string }>(
-      `SELECT count(*)::text AS total FROM sale_invoices i WHERE ${filter}`,
+      `SELECT count(*)::text AS total FROM sale_invoices i JOIN customers c ON c.id = i.customer_id WHERE ${filter}`,
       values,
     );
     values.push(limit, offset);
     const result = await this.database.pool.query(
-      `SELECT i.id, i.status, i.doc_no, i.doc_date, i.grand_total, i.sale_type, i.customer_id,
-         COALESCE(i.customer_name, c.name) AS customer_name, i.staff_id, COALESCE(i.staff_name, s.name) AS staff_name
+      `SELECT i.id, i.status, i.doc_no, i.doc_date, i.grand_total, i.sale_type, i.supply_type, i.customer_id,
+         COALESCE(i.customer_name, c.name) AS customer_name, i.staff_id, COALESCE(i.staff_name, s.name) AS staff_name,
+         CASE WHEN i.status = 'posted' THEN GREATEST(0, i.grand_total
+           - COALESCE((SELECT SUM(amount) FROM receipts r WHERE r.sale_invoice_id = i.id AND r.status = 'posted'), 0)
+           - COALESCE((SELECT SUM(grand_total) FROM credit_notes n WHERE n.sale_invoice_id = i.id AND n.status = 'posted'), 0)
+           - COALESCE((SELECT SUM(amount) FROM sale_credit_applications a WHERE a.sale_invoice_id = i.id), 0)) END AS due
        FROM sale_invoices i
        JOIN customers c ON c.id = i.customer_id
        LEFT JOIN staff s ON s.id = i.staff_id
@@ -135,6 +150,8 @@ export class SaleService {
         docDate: day(row.doc_date),
         grandTotal: Number(row.grand_total),
         saleType: row.sale_type as "retail" | "wholesale",
+        supplyType: (row.supply_type as "intra" | "inter" | null) ?? null,
+        due: row.due === null ? null : Number(row.due),
         customerId: row.customer_id as string,
         customerName: row.customer_name as string,
         staffId: (row.staff_id as string | null) ?? null,
@@ -329,7 +346,7 @@ export class SaleService {
         byYear.set(fy, [...(byYear.get(fy) ?? []), receipt.id]);
       }
       for (const [fy, ids] of byYear) {
-        const numbers = await takeNumbers(client, companyId, "receipt", "RCT", fy, ids.length);
+        const numbers = await takeNumbers(client, companyId, "receipt", fy, ids.length);
         for (const [index, receiptId] of ids.entries()) {
           await client.query(
             `UPDATE receipts SET status = 'posted', doc_no = $2, fy = $3, posted_by = $4, posted_at = now() WHERE id = $1`,
@@ -341,7 +358,7 @@ export class SaleService {
         await client.query("INSERT INTO sale_credit_applications (sale_invoice_id, amount) VALUES ($1, $2)", [id, due.rows[0].credit]);
       }
       const fy = financialYear(day(header.doc_date));
-      const [docNo] = await takeNumbers(client, companyId, "sale_invoice", "INV", fy, 1);
+      const [docNo] = await takeNumbers(client, companyId, "sale_invoice", fy, 1);
       await client.query(
         `UPDATE sale_invoices i
          SET status = 'posted', doc_no = $2, fy = $3,
@@ -846,23 +863,6 @@ async function lockDraft(
   if (!result.rows[0]) throw new NotFoundException("Sale invoice not found");
   if (result.rows[0].status !== "draft") throw new BadRequestException("posted sale invoice cannot be changed");
   return result.rows[0];
-}
-
-async function takeNumbers(client: PoolClient, companyId: string, docType: string, prefix: string, fy: string, count: number): Promise<string[]> {
-  await client.query(
-    `INSERT INTO document_series (company_id, doc_type, fy, prefix) VALUES ($1, $2, $3, $4)
-     ON CONFLICT (company_id, doc_type, fy) DO NOTHING`,
-    [companyId, docType, fy, prefix],
-  );
-  const series = await client.query<{ next_number: number }>(
-    "SELECT next_number FROM document_series WHERE company_id = $1 AND doc_type = $2 AND fy = $3 FOR UPDATE",
-    [companyId, docType, fy],
-  );
-  await client.query(
-    "UPDATE document_series SET next_number = next_number + $4 WHERE company_id = $1 AND doc_type = $2 AND fy = $3",
-    [companyId, docType, fy, count],
-  );
-  return Array.from({ length: count }, (_, index) => `${prefix}/${fy}/${String(series.rows[0].next_number + index).padStart(4, "0")}`);
 }
 
 function splitDiscount(totalPaise: number, qtyMilli: number[]): string[] {

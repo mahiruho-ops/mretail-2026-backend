@@ -37,6 +37,10 @@ import { ProductsService } from "./products/products.service";
 import { RateLimiter } from "./rate-limit/rate-limiter";
 import { RateLimitGuard } from "./rate-limit/rate-limit.guard";
 import { RedisClient } from "./redis/redis.client";
+import { DashboardController } from "./dashboard/dashboard.controller";
+import { DashboardService } from "./dashboard/dashboard.service";
+import { DocumentSeriesController } from "./document-series/document-series.controller";
+import { DocumentSeriesService } from "./document-series/document-series.service";
 import { StaffController } from "./staff/staff.controller";
 import { StaffService } from "./staff/staff.service";
 import { StockController } from "./stock/stock.controller";
@@ -60,6 +64,8 @@ import { UnitsService } from "./units/units.service";
     CustomersController,
     SuppliersController,
     StaffController,
+    DashboardController,
+    DocumentSeriesController,
     OpeningStockController,
     PurchaseBillController,
     PaymentController,
@@ -84,6 +90,8 @@ import { UnitsService } from "./units/units.service";
     CustomersService,
     SuppliersService,
     StaffService,
+    DashboardService,
+    DocumentSeriesService,
     OpeningStockService,
     PurchaseBillService,
     PaymentService,

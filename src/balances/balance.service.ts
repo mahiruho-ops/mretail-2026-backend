@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { isUuid, MembershipService } from "../company/membership.service";
+import { dateParam, shopToday } from "../common/dates";
 import { Database } from "../db/database";
 
 const customerBalanceSql = `
@@ -12,7 +13,7 @@ const customerBalanceSql = `
   - COALESCE((SELECT SUM(n.grand_total) FROM credit_notes n WHERE n.customer_id = c.id AND n.company_id = c.company_id AND n.status = 'posted'), 0)
 `;
 
-const customerCreditSql = `
+export const customerCreditSql = `
   COALESCE((
     SELECT SUM(GREATEST(0,
       COALESCE((SELECT SUM(amount) FROM receipts r WHERE r.sale_invoice_id = i.id AND r.status = 'posted'), 0)
@@ -58,12 +59,12 @@ const supplierCreditSql = `
   ), 0)
 `;
 
-const saleDueSql = `GREATEST(0, i.grand_total
+export const saleDueSql = `GREATEST(0, i.grand_total
   - COALESCE((SELECT SUM(amount) FROM receipts r WHERE r.sale_invoice_id = i.id AND r.status = 'posted'), 0)
   - COALESCE((SELECT SUM(grand_total) FROM credit_notes n WHERE n.sale_invoice_id = i.id AND n.status = 'posted'), 0)
   - COALESCE((SELECT SUM(amount) FROM sale_credit_applications a WHERE a.sale_invoice_id = i.id), 0))`;
 
-const billDueSql = `GREATEST(0, b.grand_total
+export const billDueSql = `GREATEST(0, b.grand_total
   - COALESCE((SELECT SUM(amount) FROM payments p WHERE p.purchase_bill_id = b.id AND p.status = 'posted'), 0)
   - COALESCE((SELECT SUM(grand_total) FROM debit_notes d WHERE d.purchase_bill_id = b.id AND d.status = 'posted'), 0)
   - COALESCE((SELECT SUM(amount) FROM purchase_credit_applications a WHERE a.purchase_bill_id = b.id), 0))`;
@@ -106,13 +107,23 @@ export class BalanceService {
     );
   }
 
-  async customer(userId: string, companyId: string, customerId: string) {
+  async customer(userId: string, companyId: string, customerId: string, query: unknown = {}) {
     await this.membership.requireMember(userId, companyId);
     if (!isUuid(customerId)) throw new BadRequestException("Invalid customer id");
+    const asOfDate = dateParam(record(query).asOfDate, "asOfDate") ?? shopToday();
     const header = await this.database.pool.query(
-      `SELECT c.id, c.name, c.phone, c.is_cash, (${customerBalanceSql}) AS balance, (${customerCreditSql}) AS unapplied_credit
+      `SELECT c.id, c.name, c.phone, c.is_cash, (${customerBalanceSql}) AS balance, (${customerCreditSql}) AS unapplied_credit,
+         COALESCE((
+           SELECT SUM(n.grand_total) FROM credit_notes n
+           WHERE n.company_id = c.company_id AND n.customer_id = c.id AND n.status = 'posted' AND n.doc_date = $3
+         ), 0)
+         - COALESCE((
+           SELECT SUM(a.amount) FROM sale_credit_applications a
+           JOIN sale_invoices i ON i.id = a.sale_invoice_id
+           WHERE i.company_id = c.company_id AND i.customer_id = c.id AND i.doc_date = $3
+         ), 0) AS same_day_credit
        FROM customers c WHERE c.id = $1 AND c.company_id = $2`,
-      [customerId, companyId],
+      [customerId, companyId, asOfDate],
     );
     if (!header.rows[0]) throw new NotFoundException("Customer not found");
     const sales = await this.database.pool.query(
@@ -150,6 +161,9 @@ export class BalanceService {
       isCash: row.is_cash === true,
       balance: Number(row.balance),
       unappliedCredit: Number(row.unapplied_credit),
+      asOfDate,
+      sameDayCreditAvailable:
+        row.is_cash === true ? Math.max(0, Math.min(Number(row.same_day_credit), Number(row.unapplied_credit))) : null,
       sales: sales.rows.map((sale) => ({
         id: String(sale.id),
         docNo: sale.doc_no as string,

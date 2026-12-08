@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from "@nestjs/common";
 import { isUuid, MembershipService } from "../company/membership.service";
+import { addDays, dateParam, shopToday, withinDays } from "../common/dates";
 import { Database } from "../db/database";
 
 export type ProductStock = {
@@ -24,6 +25,11 @@ export type LotStock = {
   unitCost: number;
   hsn: string;
   gstPercent: number;
+  expiryStatus: "expired" | "expiring_soon" | "valid";
+  sourceType: "purchase_bill" | "opening_stock";
+  sourceId: string;
+  sourceDocNo: string;
+  sourceDocDate: string;
 };
 
 @Injectable()
@@ -102,6 +108,18 @@ export class StockService {
       values.push(input.sellableOn);
       where.push(`l.qty_on_hand > 0 AND (l.expiry_date IS NULL OR l.expiry_date >= $${values.length}::date)`);
     }
+    const asOf = dateParam(input.asOfDate, "asOfDate") ?? shopToday();
+    values.push(asOf, addDays(asOf, withinDays(input.expiringWithinDays)));
+    const asOfParam = `$${values.length - 1}::date`;
+    const soonParam = `$${values.length}::date`;
+    const status = `CASE WHEN l.expiry_date < ${asOfParam} THEN 'expired' WHEN l.expiry_date <= ${soonParam} THEN 'expiring_soon' ELSE 'valid' END`;
+    if (input.expiryStatus !== undefined && input.expiryStatus !== "") {
+      if (input.expiryStatus !== "expired" && input.expiryStatus !== "expiring_soon" && input.expiryStatus !== "valid") {
+        throw new BadRequestException("expiryStatus must be expired, expiring_soon, or valid");
+      }
+      values.push(input.expiryStatus);
+      where.push(`${status} = $${values.length}`);
+    }
     if (input.inStock === "true") where.push("l.qty_on_hand > 0");
     if (input.inStock === "false") where.push("l.qty_on_hand = 0");
     if (input.inStock !== undefined && input.inStock !== "" && input.inStock !== "true" && input.inStock !== "false") {
@@ -114,12 +132,26 @@ export class StockService {
       JOIN units u ON u.id = p.unit_id
       WHERE ${filter}
     `;
-    const count = await this.database.pool.query<{ total: string }>(`SELECT count(*)::text AS total ${from}`, values);
+    const count = await this.database.pool.query<{ total: string }>(
+      `SELECT count(*)::text AS total ${from} AND ${asOfParam} <= ${soonParam}`,
+      values,
+    );
     values.push(limit, offset);
     const result = await this.database.pool.query(
       `SELECT l.id, l.product_id, p.name AS product_name, p.sku, u.name AS unit_name, l.batch_no, l.expiry_date,
-         l.qty_on_hand, l.unit_cost, l.hsn, l.gst_percent
-       ${from}
+         l.qty_on_hand, l.unit_cost, l.hsn, l.gst_percent, ${status} AS expiry_status,
+         CASE WHEN l.purchase_line_id IS NOT NULL THEN 'purchase_bill' ELSE 'opening_stock' END AS source_type,
+         COALESCE(pb.id, os.id) AS source_id,
+         COALESCE(pb.doc_no, os.doc_no) AS source_doc_no,
+         COALESCE(pb.doc_date, os.doc_date) AS source_doc_date
+       FROM stock_lots l
+       JOIN products p ON p.id = l.product_id
+       JOIN units u ON u.id = p.unit_id
+       LEFT JOIN purchase_lines pl ON pl.id = l.purchase_line_id
+       LEFT JOIN purchase_bills pb ON pb.id = pl.purchase_bill_id
+       LEFT JOIN opening_stock_lines ol ON ol.id = l.opening_stock_line_id
+       LEFT JOIN opening_stocks os ON os.id = ol.opening_stock_id
+       WHERE ${filter}
        ORDER BY p.name, l.expiry_date ASC NULLS LAST, l.created_at, l.id
        LIMIT $${values.length - 1} OFFSET $${values.length}`,
       values,
@@ -137,6 +169,11 @@ export class StockService {
         unitCost: Number(row.unit_cost),
         hsn: row.hsn as string,
         gstPercent: Number(row.gst_percent),
+        expiryStatus: row.expiry_status as "expired" | "expiring_soon" | "valid",
+        sourceType: row.source_type as "purchase_bill" | "opening_stock",
+        sourceId: row.source_id as string,
+        sourceDocNo: row.source_doc_no as string,
+        sourceDocDate: day(row.source_doc_date),
       })),
       total: Number(count.rows[0].total),
       limit,

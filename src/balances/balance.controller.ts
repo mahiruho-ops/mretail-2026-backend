@@ -16,8 +16,9 @@ export class BalanceController {
     @Req() request: { user: AuthUser },
     @Param("companyId") companyId: string,
     @Param("customerId") customerId: string,
+    @Query() query: unknown,
   ) {
-    return this.balances.customer(request.user.id, companyId, customerId);
+    return this.balances.customer(request.user.id, companyId, customerId, query);
   }
 
   @Get("supplier-balances")

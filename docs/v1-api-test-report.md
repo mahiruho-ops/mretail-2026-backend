@@ -683,6 +683,74 @@ Leftover from this run: a draft in `TEST M3RT Company` created with no staff (`4
 - Staff: `TEST M7ST Asha Rao` (`1c53738f-0fa6-4db6-9807-89905250cf17`, deactivated), `TEST M7ST Ravi` (`3e63828e-7270-4cd5-9c78-c2d5e9454773`, deactivated), `TEST M7ST Meera` (`027936cf-f1b2-4bd2-bbee-fa94947f8561`, inactive). One active record named `TEST M7ST Meera` was created as `TEST M7ST Conf` and renamed. Its ID was not recorded.
 - Sales on `TEST M3RT Company`, customer `TEST M5RC Cust`, product `TEST M5RC Soap 2` (2 pieces): `INV/2026-27/0009` (staff `TEST M7ST Asha Rao`, kept after rename and deactivation) and `INV/2026-27/0010` (staff cleared after the deactivation refusal).
 
+## Client endpoints (Neon audit, Dec 4) — tested
+
+The coding agent built the seven items in `client/docs-client/03-required-backend-endpoints.md`. No migration is needed: restart the dev API and test. The e2e suite covers them (`test/e2e/client-endpoints.test.ts`, 72 of 72 pass). Use a TEST shop, not Demo or Sharma, especially for the document series, because a prefix change is permanent once a document posts.
+
+**Defaults decided by the coding agent** (tell the user if any looks wrong):
+
+- "Today" is the date in India (IST), not UTC. Every route that judges expiry takes `asOfDate` (YYYY-MM-DD) to override it.
+- "Expiring soon" means an expiry from `asOfDate` up to `asOfDate + expiringWithinDays`. The default is 30; the allowed range is 1 to 365. "Expired" means before `asOfDate`. "Valid" means no expiry, or later than the window.
+- Dashboard GST for the period: output tax = posted sales − posted credit notes; input tax = posted purchase bills − posted debit notes; `netLiability` = output − input. It can be negative, meaning input credit exceeds output.
+- Dashboard balances (receivables, payables, unapplied credit) are current totals, not limited to the period.
+- `due` on list rows is `null` for drafts.
+- Document series prefix: 1 to 3 letters, digits or hyphens, saved in capitals. This is because GST caps an invoice number at 16 characters and `PREFIX/2026-27/0001` already uses 13 without the prefix.
+
+### What to test
+
+| # | Area | Check | Expected | Result |
+|---|---|---|---|---|
+| N1 | Dashboard | `GET /companies/{id}/dashboard` | 200 with `asOfDate`, `period` "today", `fromDate`, `toDate`, `kpis`, `gstSummary`, `series` (14 days, last = today), `lotAlerts`, `draftCounts`, `recentDocuments` (up to 10 posted documents of any type, newest first) | Pass. 200 with all keys. 14-day series ends today. 10 newest posted documents of mixed types |
+| N2 | Dashboard | `?period=7d&asOfDate=X` and `?period=month&asOfDate=X` | `fromDate` = X − 6 days, and the 1st of X's month | Pass. period=7d gives fromDate 2026-11-28. period=month gives 2026-12-01 |
+| N3 | Dashboard | Post a sale and a purchase on one day, then `?asOfDate=` that day | `salesPostedTotal`, the retail/wholesale split, `receiptsTotal`, `purchasesPostedTotal` and the GST figures match the posted documents | Pass. Today: sales 512 (retail 400, wholesale 112), receipts 160, purchases 1215, output tax 44.14, input tax 105.20, net -61.06. All match the posted documents |
+| N4 | Dashboard | `kpis.customerReceivablesTotal` / `supplierPayablesTotal` | Equal the sum of `balance` in `/customer-balances` and `/supplier-balances` for parties that owe (no unapplied credit in the shop) | Pass. Receivables 3862 equal the sum of positive customer balances. Payables 1215 equal the supplier balance. Cash credit (-60) is excluded and shown as unapplied credit (see notes) |
+| N5 | Dashboard | `lotAlerts` | Counts only lots with stock. Items are expired first, then expiring soon, at most 10 | Pass. Default 30 days: 1 expired and 1 expiring soon, expired listed first. expiringWithinDays=10 drops the 16-day lot. The 10-item cap was not exercised |
+| N6 | Dashboard | `period=year`, `chartDays=31`, `chartDays=6`, another user's shop | 400, 400, 400, 404 | Pass. period=year 400, chartDays=31 400, chartDays=6 400, another user's shop 404 |
+| N7 | Products | `GET /products/{id}` of a product on any line (a draft counts) | `usedOnDocs: true`; a new product shows `false` | Pass for posted lines: true for products on posted or opening documents, false for a new product. Draft-only case not isolatable (see notes) |
+| N8 | Products | Physical product with lots | `qtyOnHand`, `sellableQty` (stock in lots not expired on `asOfDate`), `lotCount` (all lots, as on `/stock`), `hasExpiredLot`, `hasExpiringSoonLot` (stock left only) | Pass. Expiry A product: qtyOnHand 14, sellableQty 12, lotCount 4 (as /stock), hasExpiredLot and hasExpiringSoonLot true |
+| N9 | Products | Service product | The five stock fields are `null` | Pass. Service product: all five stock fields null |
+| N10 | Products | `?search=` part of an HSN; `?gstPercent=5`; `?gstPercent=7` | Matches by HSN; only 5% products; 400 | Pass. HSN 3401 gives 7 products. gstPercent=5 gives only the 5% product. gstPercent=7 gives 400 |
+| N11 | Products | POST / PATCH response | Also carries `usedOnDocs` and the stock fields | Pass. POST 201 and PATCH 200 carry usedOnDocs and the stock fields |
+| N12 | Cash credit | Cash sale, then a credit note on it the same day, then `GET /customer-balances/{cashId}?asOfDate=` that day | `sameDayCreditAvailable` = the credit note total; next day 0 | Pass. Same-day credit 100 after a cash sale and its credit note. Next day 0 |
+| N13 | Cash credit | Use part of it on another cash sale (`creditToApply`) the same day | `sameDayCreditAvailable` drops by that amount | Pass. 100 drops to 60 after 40 is applied on another cash sale the same day |
+| N14 | Cash credit | Named customer | `sameDayCreditAvailable: null`; `asOfDate=30-11-2026` gives 400 | Pass. Named customer gives null. asOfDate=30-11-2026 gives 400 |
+| N15 | Sales list | `search` (part of a doc number or customer name), `saleType`, `fromDate`, `toDate` | Filters apply, and `total` matches | Pass. search 0011 gives 1. Customer name gives 16 (Cash excluded). saleType=wholesale gives 1. Date range 2026-12-04 gives 4. Totals match rows |
+| N16 | Sales list | Rows | `due` (posted: what is left after receipts, credit notes and applied credit; draft: `null`) and `supplyType` | Pass. Posted due: 0 (paid) and 200 (open). Draft due null. supplyType intra |
+| N17 | Sales list | `fromDate` after `toDate`; `saleType=bulk`; `fromDate=2026-02-30` | 400 each | Pass. 400 each: fromDate after toDate, saleType=bulk, fromDate=2026-02-30 |
+| N18 | Purchase list | `supplierId`, `search` (doc number or supplier name), `fromDate`, `toDate` | Filters apply | Pass. supplierId gives 2 rows. Search by document part 2. Search by supplier name 2. Date range 2. Unknown supplier 0 |
+| N19 | Purchase list | Rows | `due` and `supplyType` as for sales | Pass. Due 235 and 980 (unpaid). supplyType intra |
+| N20 | Stock lots | Rows | `expiryStatus`, `sourceType` (`purchase_bill` or `opening_stock`), `sourceId`, `sourceDocNo`, `sourceDocDate` | Pass. expiryStatus, sourceType (purchase_bill and opening_stock), sourceId, sourceDocNo, sourceDocDate present |
+| N21 | Stock lots | `?expiryStatus=expired`, `expiring_soon`, `valid`, with `asOfDate` and `expiringWithinDays` | Filters by the rules above; `expiryStatus=old` and `expiringWithinDays=0` give 400 | Pass. expiryStatus=old 400. expiringWithinDays=0 400. Expired as of 2027-01-15 gives 2 lots. Expiring soon as of 2026-12-01 with 30 days gives 1. A 5-day window gives 0 |
+| N22 | Series | `GET /companies/{id}/document-series` | 7 rows for the current FY: `docType`, `fy`, `prefix`, `nextNumber`, `nextDocNo`, `editable` (true until the first document of that type posts in that FY) | Pass. 7 rows for 2026-27 with all fields. editable true |
+| N23 | Series | `PATCH /document-series/sale_invoice` `{ "prefix": "bil" }` in a TEST shop with no invoice posted this FY, then post an invoice | 200 with prefix `BIL`; the invoice number is `BIL/2026-27/0001` | Pass. PATCH 200 with prefix BIL. First posted invoice BIL/2026-27/0001 (TEST M9DB Series Shop) |
+| N24 | Series | PATCH again after that post | 400 "... already posted in 2026-27; its prefix cannot change" | Pass. 400 'a sale_invoice is already posted in 2026-27; its prefix cannot change' |
+| N25 | Series | Prefix `TOOLONG`, `A/B`; another type's prefix (`RCT`); docType `invoice`; `fy: "2026-28"`; unknown field | 400, 400, 409, 400, 400, 400 | Pass. TOOLONG 400. A/B 400. RCT 409 'prefix RCT is already used by receipt in 2026-27'. docType invoice 400. fy 2026-28 400 (wording, see CL-1). Unknown field 400. Prefix unchanged |
+| N26 | Series | `GET ?fy=2027-28` after N23 | `sale_invoice` shows `BIL` (a new year inherits the latest earlier prefix), `nextNumber` 1 | Pass. fy=2027-28: sale_invoice BIL, nextNumber 1, nextDocNo BIL/2027-28/0001. All seven types listed |
+| N27 | Series | Non-owner or another user's shop | 404 | Pass. GET and PATCH on TEST M4UN Shop (another user's) give 404 'Company not found' |
+| N28 | Swagger | New query parameters and the document-series body | Shown on each route | Pass. Spec lists dashboard period, chartDays, asOfDate, expiringWithinDays; document-series fy; PATCH prefix and fy with descriptions; lot filters; product and list query parameters |
+
+## Client endpoints results (Dec 4)
+
+Tested on Dec 4, 2026 against the dev API restarted by the user. All 28 checks pass, with the notes below. Two TEST shops were used. `TEST M3RT Company` (`fcf8dd2e-79ef-4725-8cbf-c31f097406fe`) carries the main checks. `TEST M9DB Series Shop` (`d1725176-fb96-4ae3-a6de-eb2d4d785f68`, GSTIN `27ABCDE1234F1Z0`, state 27) was created for the document series, because a prefix change is permanent once an invoice of that type posts in the year. Demo and Sharma were not changed. The e2e suite was not re-run here; these results come from calling the API directly.
+
+### Data left in the TEST shops
+
+- `TEST M3RT Company`: supplier `TEST M9DB Supplier`. Products `TEST M9DB Fresh` (HSN 3401, 12%), `TEST M9DB Five` (HSN 1905, 5%; renamed and back), `TEST M9DB Service` (service, HSN 998314, 18%), `TEST M9DB Draft Only` (opening stock `OS/2026-27/0007`, 5 pieces). Expiry lots on `TEST M5RC C3 Expiry A`: `M9DB-SOON` (expires 2026-12-20, 5 pieces) and `M9DB-OLD` (expired 2026-11-30, 2 pieces). Purchase bills `PB/2026-27/0001` (980) and `PB/2026-27/0002` (235). Sales `INV/2026-27/0011` (200, open), `INV/2026-27/0012` (cash 100), `INV/2026-27/0013` (cash 60 plus 40 credit), `INV/2026-27/0014` (wholesale 112, open). Credit note `CN/2026-27/0001` (100, Cash customer, same day). Receipts `RCT/2026-27/0001` and `RCT/2026-27/0002`.
+- `TEST M9DB Series Shop` (new): sale prefix `BIL` is now fixed for 2026-27 (`BIL/2026-27/0001` posted, cash 100). Opening stock `OS/2026-27/0001` for `TEST M9DB Series Item` (10 pieces).
+
+### Findings and decisions
+
+- **CL-1 (Verified Dec 4).** `PATCH /document-series/sale_invoice` with `"fy": "2026-28"` returns 400 "fy must look like 2026-27". The refusal is right, because a financial year runs from 2026-27 to 2027-28, but the message reads as if the format were fine. Suggested wording: "fy must be one financial year, like 2026-27".
+  - Fix (coding agent): the message is now "fy must be one financial year, like 2026-27". Re-test Dec 4: passed. The same request returns 400 with that text.
+- **CL-2 (Verified Dec 4).** Re-test Dec 4 on `TEST M3RT Company`: (1) draft with expiry 2026-11-30 and `docDate` 2026-12-04 gives 400 with the message below; (2) draft with expiry equal to `docDate` gives 201, moving `docDate` to 2026-12-05 gives 400, and the unchanged draft posts with 200 as `PB/2026-27/0003`; (3) opening stock with expiry 2026-11-30 posts with 200 as `OS/2026-27/0008`. Left in the shop: `PB/2026-27/0003` (3 pieces, lot expiry 2026-12-04, batch `RT-EQ`) and `OS/2026-27/0008` (2 pieces, expired lot, batch `RT-OPEN-PAST`). Fix (coding agent): a purchase line whose expiry date is before the bill date is refused at draft create, at draft update (including a change to only `docDate`), and at post, with 400 "lines[N] (product name): expiry date is before the bill date; expired stock cannot be bought". `N` counts from 0. An expiry on the bill date itself is accepted. Opening stock is not changed: a shop going live may still hold expired stock that it must record and return. Lots already posted, such as `M9DB-OLD`, stay as they are. Re-test: (1) a draft with an expiry before `docDate` gives 400; (2) a draft with expiry equal to `docDate` gives 201, moving `docDate` one day later gives 400, and the unchanged draft posts with 200; (3) opening stock with a past expiry still posts. Original finding: A purchase line accepts an expiry date earlier than the bill date and posts it. The purchase form has no check on expiry, while sales refuse an expired lot. Example: bill dated 2026-12-04 with `M9DB-OLD` expiry 2026-11-30 posted with 200 (the lot is held, never sold, and shows in the expired alerts). `M9DB-OLD` (expired 2026-11-30) was posted on Dec 4 and is held as an expired lot. It is never sold, and it appears in the expired alerts. `v1-requirements.md` does not say whether expired stock can be bought. Options: (a) keep it allowed, for stock that is returned or written off; (b) refuse it at purchase, as the sale side refuses expired lots.
+
+### Notes that are not failures
+
+- N4: receivables equal the sum of positive customer balances (3862). The Cash customer's −60 credit is excluded from that sum and shown separately as unapplied credit (60). This matches the stated definition ("parties that owe").
+- N5: the "at most 10" cap was not exercised, because only two lots were in alert.
+- N7: the draft-only case cannot be isolated. A draft needs stock (creating one on a product with no stock returns 400 "not enough stock"), and stock only comes from posted documents, which already count as use. The posted-line case passes.
+- N6, N12 to N14: the dashboard and balance endpoints use IST for "today", as the coding agent described.
+
 ## Client readiness (backend)
 
 Checked on Dec 2, 2026 against the API restarted at 3:42 PM. These map to the "Rate limits", "API" and "Done when" sections of `v1-steps.md`.

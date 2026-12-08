@@ -48,6 +48,7 @@ Env-configured, enforced before feature work, backed by Redis.
 - [x] Stock by product and by lot.
 - [x] Customer balance and the documents behind it. Supplier balance the same way.
 - [x] Read endpoints used by print for sale invoice, credit note, purchase bill, debit note, receipt, and payment.
+- [x] Client support: dashboard summary, product `usedOnDocs` and stock summary, cash same-day credit, list search, date filters and due, lot expiry status and source document, editable document-series prefixes.
 - [x] Create returns 201 and `POST .../{id}/post` returns 200. Unknown body fields return 400. Due, batch, and expiry checks run at draft save and again at post.
 
 ## Client

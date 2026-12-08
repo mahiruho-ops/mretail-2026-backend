@@ -51,6 +51,7 @@ const bodies: Record<string, unknown> = {
   "PATCH /companies/{companyId}/suppliers/{id}": { phone: "9855555555", isActive: true },
   "POST /companies/{companyId}/staff": { name: "Asha Patil", phone: "9866666666" },
   "PATCH /companies/{companyId}/staff/{id}": { isActive: false },
+  "PATCH /companies/{companyId}/document-series/{docType}": { prefix: "BIL", fy: "2026-27" },
   "POST /companies/{companyId}/opening-stocks": {
     docDate: "2026-11-30",
     note: "stock on go-live day",
@@ -305,6 +306,17 @@ const schemas: Record<string, Schema> = {
   "PATCH /companies/{companyId}/suppliers/{id}": partial(party, "Send only the fields to change. gstin and stateCode must still match after the change."),
   "POST /companies/{companyId}/staff": staff,
   "PATCH /companies/{companyId}/staff/{id}": partial(staff, "Send only the fields to change."),
+  "PATCH /companies/{companyId}/document-series/{docType}": {
+    ...object(
+      {
+        prefix: text("1 to 3 letters, digits, or hyphens, saved in capitals. Keeps PREFIX/2026-27/0001 within the 16 characters GST allows"),
+        fy: text("financial year like 2026-27; default the current one. Cannot change once a document of this type is posted in that year"),
+      },
+      ["prefix"],
+    ),
+    description:
+      "docType is opening_stock, purchase_bill, payment, debit_note, sale_invoice, receipt, or credit_note. A prefix used by another type in the same year is refused. A later year starts with the latest earlier prefix.",
+  },
   "POST /companies/{companyId}/opening-stocks": openingStock,
   "PATCH /companies/{companyId}/opening-stocks/{id}": partial(openingStock, `${docLock} lines replaces all lines.`),
   "POST /companies/{companyId}/purchase-bills": purchaseBill,
@@ -329,6 +341,12 @@ const paging: Query[] = [
 ];
 const search: Query = { name: "search", description: "text search" };
 const status: Query = { name: "status", description: "draft or posted" };
+const asOfDate: Query = { name: "asOfDate", description: "YYYY-MM-DD, default today (IST); the day expiry is judged on" };
+const expiringWithinDays: Query = { name: "expiringWithinDays", description: "1 to 365, default 30; a lot expiring within this many days of asOfDate is expiring soon", type: "integer" };
+const dateRange: Query[] = [
+  { name: "fromDate", description: "YYYY-MM-DD, document date on or after" },
+  { name: "toDate", description: "YYYY-MM-DD, document date on or before" },
+];
 
 const queries: Record<string, Query[]> = {
   "/companies/{companyId}/units": [
@@ -336,30 +354,68 @@ const queries: Record<string, Query[]> = {
     { name: "isActive", description: "true or false", type: "boolean" },
   ],
   "/companies/{companyId}/products": [
-    search,
+    { name: "search", description: "name, SKU, or HSN" },
     { name: "type", description: "physical or service" },
+    { name: "gstPercent", description: "0, 5, 12, 18, or 28", type: "integer" },
     { name: "isActive", description: "true or false", type: "boolean" },
     { name: "trackBatch", description: "true or false", type: "boolean" },
     { name: "trackExpiry", description: "true or false", type: "boolean" },
+    asOfDate,
+    expiringWithinDays,
     ...paging,
   ],
+  "/companies/{companyId}/products/{id}": [asOfDate, expiringWithinDays],
   "/companies/{companyId}/customers": [search, { name: "isCash", description: "true for the walk-in Cash customer", type: "boolean" }, { name: "isActive", description: "true or false", type: "boolean" }, ...paging],
   "/companies/{companyId}/suppliers": [search, { name: "isActive", description: "true or false", type: "boolean" }, ...paging],
   "/companies/{companyId}/opening-stocks": [status, ...paging],
-  "/companies/{companyId}/purchase-bills": [status, { name: "supplierId", description: "supplier id" }, ...paging],
+  "/companies/{companyId}/purchase-bills": [
+    status,
+    { name: "supplierId", description: "supplier id" },
+    { name: "search", description: "document number or supplier name" },
+    ...dateRange,
+    ...paging,
+  ],
   "/companies/{companyId}/payments": [status, { name: "purchaseBillId", description: "purchase bill id" }, ...paging],
   "/companies/{companyId}/debit-notes": [status, { name: "purchaseBillId", description: "purchase bill id" }, ...paging],
   "/companies/{companyId}/staff": [search, { name: "isActive", description: "true or false", type: "boolean" }, ...paging],
-  "/companies/{companyId}/sale-invoices": [status, { name: "customerId", description: "customer id" }, { name: "staffId", description: "staff id" }, ...paging],
+  "/companies/{companyId}/sale-invoices": [
+    status,
+    { name: "customerId", description: "customer id" },
+    { name: "staffId", description: "staff id" },
+    { name: "saleType", description: "retail or wholesale" },
+    { name: "search", description: "document number or customer name" },
+    ...dateRange,
+    ...paging,
+  ],
   "/companies/{companyId}/receipts": [status, { name: "saleInvoiceId", description: "sale invoice id" }, ...paging],
   "/companies/{companyId}/credit-notes": [status, { name: "saleInvoiceId", description: "sale invoice id" }, ...paging],
-  "/companies/{companyId}/stock": [search, ...paging],
+  "/companies/{companyId}/stock": [
+    search,
+    { name: "isActive", description: "true or false", type: "boolean" },
+    { name: "inStock", description: "true or false", type: "boolean" },
+    ...paging,
+  ],
   "/companies/{companyId}/stock/lots": [
     { name: "productId", description: "product id" },
+    { name: "search", description: "product name, SKU, or batch" },
     { name: "sellableOn", description: "YYYY-MM-DD; only lots with stock that have not expired on that date" },
+    { name: "inStock", description: "true or false", type: "boolean" },
+    { name: "expiryStatus", description: "expired, expiring_soon, or valid (no expiry or later than the window)" },
+    asOfDate,
+    expiringWithinDays,
     ...paging,
   ],
   "/companies/{companyId}/customer-balances": [search, { name: "nonZero", description: "true to hide settled parties", type: "boolean" }, ...paging],
+  "/companies/{companyId}/customer-balances/{customerId}": [
+    { name: "asOfDate", description: "YYYY-MM-DD, default today (IST); the day sameDayCreditAvailable is for (Cash customer only)" },
+  ],
+  "/companies/{companyId}/dashboard": [
+    { name: "period", description: "today, 7d (7 days ending asOfDate), or month (1st of the month to asOfDate); default today" },
+    { name: "chartDays", description: "7 to 30, default 14; days in the sales and receipts series ending asOfDate", type: "integer" },
+    asOfDate,
+    expiringWithinDays,
+  ],
+  "/companies/{companyId}/document-series": [{ name: "fy", description: "financial year like 2026-27; default the current one" }],
   "/companies/{companyId}/supplier-balances": [search, { name: "nonZero", description: "true to hide settled parties", type: "boolean" }, ...paging],
 };
 
