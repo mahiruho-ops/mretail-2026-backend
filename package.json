@@ -7,6 +7,7 @@
     "start:dev": "nest start --watch",
     "db:migrate": "node --experimental-strip-types src/db/migrate.ts",
     "db:seed": "node --experimental-strip-types scripts/seed.ts",
+    "db:seed:parlour": "node --experimental-strip-types scripts/seed-parlour.ts",
     "test:e2e": "node --experimental-strip-types test/e2e/run.ts"
   },
   "dependencies": {

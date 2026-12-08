@@ -2,29 +2,16 @@
 // Usage (PowerShell): $env:SEED_COOKIE="<access cookie value from the Auth UI>"; npm run db:seed
 // Optional: SEED_API_URL (default http://localhost:<PORT>/<BASE_PATH>/api from .env).
 
-import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { gstinCheckChar } from "../src/common/gst.ts";
+import { api, call, demoGstin, post, run, suffix, today } from "./seed-common.ts";
 
-const env = loadEnv();
-const cookieName = env.AUTH_ACCESS_COOKIE;
-const token = process.env.SEED_COOKIE?.trim();
-const api = (process.env.SEED_API_URL ?? `http://localhost:${env.PORT ?? "4000"}/${env.BASE_PATH ?? "mretail"}/api`).replace(/\/+$/, "");
-const today = localDay(new Date());
-
-if (!cookieName) fail("AUTH_ACCESS_COOKIE is missing from .env");
-if (!token) fail("set SEED_COOKIE to the value of the " + cookieName + " cookie after logging in through the Auth UI");
-
-void main().catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
+run(main);
 
 async function main(): Promise<void> {
   const me = await call("GET", "/me");
   console.log(`seeding as ${me.email || me.id} against ${api}`);
 
-  const suffix = randomBytes(2).toString("hex").toUpperCase();
   const shop = await call("POST", "/companies", {
-    legalName: `Demo Medical Store ${suffix}`,
+    legalName: `Demo Medical Store ${suffix()}`,
     address: "12 Station Road, Pune",
     stateCode: "27",
     stateName: "Maharashtra",
@@ -135,55 +122,4 @@ Shop "${shop.legalName}" is ready.
 
 Paracetamol batch PCM-OLD expired on 2026-10-31: selling it should be rejected.
 `);
-}
-
-async function post(path: string, resource: string, body: unknown) {
-  const draft = await call("POST", `${path}/${resource}`, body);
-  return call("POST", `${path}/${resource}/${draft.id}/post`);
-}
-
-async function call(method: string, route: string, body?: unknown): Promise<any> {
-  const response = await fetch(`${api}${route}`, {
-    method,
-    headers: { cookie: `${cookieName}=${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    const hint = response.status === 401 ? " (the cookie is missing, wrong or expired; copy it again from the browser)" : "";
-    throw new Error(`${method} ${route} failed with ${response.status}${hint}: ${text}`);
-  }
-  return text ? JSON.parse(text) : null;
-}
-
-function loadEnv(): Record<string, string> {
-  const values: Record<string, string> = {};
-  const path = join(process.cwd(), ".env");
-  if (existsSync(path)) {
-    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const eq = trimmed.indexOf("=");
-      if (eq > 0) values[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
-    }
-  }
-  for (const key of ["AUTH_ACCESS_COOKIE", "PORT", "BASE_PATH"]) {
-    if (process.env[key]) values[key] = process.env[key]!;
-  }
-  return values;
-}
-
-function demoGstin(): string {
-  const first14 = `27DEMO${randomBytes(4).toString("hex").toUpperCase()}`;
-  return first14 + gstinCheckChar(first14);
-}
-
-function localDay(date: Date): string {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function fail(message: string): never {
-  console.error(message);
-  process.exit(1);
 }
