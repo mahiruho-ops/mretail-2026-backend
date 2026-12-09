@@ -15,6 +15,8 @@ export type Product = {
   gstPercent: number;
   trackBatch: boolean;
   trackExpiry: boolean;
+  servicePrice: number | null;
+  nextLotMrp: number | null;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -43,6 +45,8 @@ type ProductRow = {
   gst_percent: string;
   track_batch: boolean;
   track_expiry: boolean;
+  service_price: string | null;
+  next_lot_mrp: string | null;
   is_active: boolean;
   created_at: Date;
   updated_at: Date;
@@ -54,14 +58,23 @@ type ProductRow = {
   has_expiring_soon_lot: boolean | null;
 };
 
-const productFields = ["type", "name", "sku", "unitId", "hsn", "gstPercent", "trackBatch", "trackExpiry"];
+const productFields = ["type", "name", "sku", "unitId", "hsn", "gstPercent", "trackBatch", "trackExpiry", "servicePrice"];
 
-const columns = `id, type, name, sku, unit_id, hsn, gst_percent, track_batch, track_expiry, is_active, created_at, updated_at`;
+const columns = `id, type, name, sku, unit_id, hsn, gst_percent, track_batch, track_expiry, service_price, is_active, created_at, updated_at`;
 
 // $1 company, $2 the day stock is judged on, $3 the last day that counts as expiring soon.
+// next_lot_mrp follows the same FIFO order a sale uses to pick lots, per base unit.
 const readFrom = `
-  SELECT p.id, p.type, p.name, p.sku, p.unit_id, p.hsn, p.gst_percent, p.track_batch, p.track_expiry, p.is_active,
-    p.created_at, p.updated_at,
+  SELECT p.id, p.type, p.name, p.sku, p.unit_id, p.hsn, p.gst_percent, p.track_batch, p.track_expiry, p.service_price,
+    p.is_active, p.created_at, p.updated_at,
+    (
+      SELECT sl2.mrp
+      FROM stock_lots sl2
+      WHERE sl2.company_id = p.company_id AND sl2.product_id = p.id AND sl2.qty_on_hand > 0
+        AND (sl2.expiry_date IS NULL OR sl2.expiry_date >= $2::date)
+      ORDER BY sl2.expiry_date ASC NULLS LAST, sl2.created_at ASC, sl2.id ASC
+      LIMIT 1
+    ) AS next_lot_mrp,
     EXISTS (SELECT 1 FROM opening_stock_lines WHERE product_id = p.id)
       OR EXISTS (SELECT 1 FROM purchase_lines WHERE product_id = p.id)
       OR EXISTS (SELECT 1 FROM sale_lines WHERE product_id = p.id) AS used,
@@ -160,13 +173,15 @@ export class ProductsService {
     const trackBatch = "trackBatch" in input ? flag(input.trackBatch, "trackBatch") : false;
     const trackExpiry = "trackExpiry" in input ? flag(input.trackExpiry, "trackExpiry") : false;
     assertServiceFlags(type, trackBatch, trackExpiry);
+    const servicePrice = "servicePrice" in input ? servicePriceOf(input.servicePrice) : null;
+    assertServicePrice(type, servicePrice);
 
     try {
       const result = await this.database.pool.query<ProductRow>(
-        `INSERT INTO products (company_id, type, name, sku, unit_id, hsn, gst_percent, track_batch, track_expiry)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        `INSERT INTO products (company_id, type, name, sku, unit_id, hsn, gst_percent, track_batch, track_expiry, service_price)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING ${columns}`,
-        [companyId, type, name, sku, unitId, hsn, gstPercent, trackBatch, trackExpiry],
+        [companyId, type, name, sku, unitId, hsn, gstPercent, trackBatch, trackExpiry, servicePrice],
       );
       return this.read(companyId, result.rows[0].id);
     } catch (error) {
@@ -225,6 +240,13 @@ export class ProductsService {
     if ("trackBatch" in input || ("type" in input && nextType === "service")) set("track_batch", nextBatch);
     if ("trackExpiry" in input || ("type" in input && nextType === "service")) set("track_expiry", nextExpiry);
     if ("isActive" in input) set("is_active", flag(input.isActive, "isActive"));
+    if ("servicePrice" in input) {
+      const servicePrice = servicePriceOf(input.servicePrice);
+      assertServicePrice(nextType, servicePrice);
+      set("service_price", servicePrice);
+    } else if ("type" in input && nextType === "physical") {
+      set("service_price", null);
+    }
     if (sets.length === 0) {
       throw new BadRequestException("No fields to update");
     }
@@ -261,6 +283,8 @@ function toProduct(row: ProductRow): Product {
     gstPercent: Number(row.gst_percent),
     trackBatch: row.track_batch,
     trackExpiry: row.track_expiry,
+    servicePrice: row.service_price === null ? null : Number(row.service_price),
+    nextLotMrp: physical && row.next_lot_mrp !== null ? Number(row.next_lot_mrp) : null,
     isActive: row.is_active,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -330,6 +354,23 @@ function flag(value: unknown, field: string): boolean {
 function assertServiceFlags(type: "physical" | "service", trackBatch: boolean, trackExpiry: boolean): void {
   if (type === "service" && (trackBatch || trackExpiry)) {
     throw new BadRequestException("a service cannot track batch or expiry");
+  }
+}
+
+function servicePriceOf(value: unknown): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new BadRequestException("servicePrice must be zero or greater");
+  }
+  if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) {
+    throw new BadRequestException("servicePrice supports at most 2 decimal places");
+  }
+  return value;
+}
+
+function assertServicePrice(type: "physical" | "service", servicePrice: number | null): void {
+  if (type === "physical" && servicePrice !== null) {
+    throw new BadRequestException("servicePrice is only allowed on service products");
   }
 }
 

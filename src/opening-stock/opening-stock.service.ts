@@ -17,6 +17,7 @@ export type OpeningLine = {
   qty: number;
   baseQty: number;
   unitCost: number;
+  mrp: number | null;
   hsn: string;
   gstPercent: number;
   sortOrder: number;
@@ -30,6 +31,7 @@ export type StockLot = {
   expiryDate: string | null;
   qtyOnHand: number;
   unitCost: number;
+  mrp: number | null;
   hsn: string;
   gstPercent: number;
 };
@@ -146,6 +148,7 @@ export class OpeningStockService {
         [companyId, docDate, note, userId],
       );
       await insertLines(client, companyId, inserted.rows[0].id, lines);
+      await assertCostWithinMrp(client, inserted.rows[0].id);
       await client.query("COMMIT");
       return this.hydrate(inserted.rows[0]);
     } catch (error) {
@@ -174,6 +177,7 @@ export class OpeningStockService {
       if ("lines" in input) {
         await client.query("DELETE FROM opening_stock_lines WHERE opening_stock_id = $1", [id]);
         await insertLines(client, companyId, id, lineInputs(input.lines));
+        await assertCostWithinMrp(client, id);
       }
       if (sets.length === 0 && !("lines" in input)) throw new BadRequestException("No fields to update");
       sets.push("updated_at = now()");
@@ -232,13 +236,14 @@ export class OpeningStockService {
         if (product.track_batch && !product.batch_no) throw new BadRequestException("batch number is required");
         if (product.track_expiry && !product.expiry_date) throw new BadRequestException("expiry date is required");
       }
+      await assertCostWithinMrp(client, id);
       const fy = financialYear(day(header.doc_date));
       const [docNo] = await takeNumbers(client, companyId, "opening_stock", fy, 1);
       await client.query(
         `INSERT INTO stock_lots (
-           company_id, product_id, opening_stock_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, hsn, gst_percent
+           company_id, product_id, opening_stock_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, mrp, hsn, gst_percent
          )
-         SELECT $2, product_id, id, batch_no, expiry_date, base_qty, round(unit_cost / factor, 2), hsn, gst_percent
+         SELECT $2, product_id, id, batch_no, expiry_date, base_qty, round(unit_cost / factor, 2), round(mrp / factor, 4), hsn, gst_percent
          FROM opening_stock_lines WHERE opening_stock_id = $1`,
         [id, companyId],
       );
@@ -260,14 +265,14 @@ export class OpeningStockService {
 
   private async hydrate(header: HeaderRow): Promise<OpeningStock> {
     const lines = await this.database.pool.query<LineRow>(
-      `SELECT id, product_id, batch_no, expiry_date, unit_id, unit_name, factor, qty, base_qty, unit_cost, hsn, gst_percent, sort_order
+      `SELECT id, product_id, batch_no, expiry_date, unit_id, unit_name, factor, qty, base_qty, unit_cost, mrp, hsn, gst_percent, sort_order
        FROM opening_stock_lines WHERE opening_stock_id = $1 ORDER BY sort_order, id`,
       [header.id],
     );
     const lots =
       header.status === "posted" && lines.rows.length > 0
         ? await this.database.pool.query<LotRow>(
-            `SELECT id, product_id, opening_stock_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, hsn, gst_percent
+            `SELECT id, product_id, opening_stock_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, mrp, hsn, gst_percent
              FROM stock_lots WHERE opening_stock_line_id = ANY($1::uuid[])
              ORDER BY created_at, id`,
             [lines.rows.map((line) => line.id)],
@@ -296,6 +301,7 @@ type LineInput = {
   unitId: string;
   qty: number;
   unitCost: number;
+  mrp: number | null;
   hsn: string | null;
   gstPercent: number | null;
   batchNo: string | null;
@@ -308,10 +314,10 @@ async function insertLines(client: PoolClient, companyId: string, openingStockId
       `WITH inserted AS (
          INSERT INTO opening_stock_lines (
            opening_stock_id, product_id, batch_no, expiry_date, unit_id, unit_name, factor,
-           qty, base_qty, unit_cost, hsn, gst_percent, sort_order
+           qty, base_qty, unit_cost, mrp, hsn, gst_percent, sort_order
          )
          SELECT $1, p.id, $4, $5, u.id, u.name, u.factor,
-           $6, round($6 * u.factor, 3), $7, COALESCE($8, p.hsn), COALESCE($9, p.gst_percent), $10
+           $6, round($6 * u.factor, 3), $7, $12, COALESCE($8, p.hsn), COALESCE($9, p.gst_percent), $10
          FROM products p
          JOIN units u ON u.id = $3 AND u.company_id = p.company_id
          WHERE p.id = $2 AND p.company_id = $11 AND p.type = 'physical' AND p.is_active
@@ -330,6 +336,7 @@ async function insertLines(client: PoolClient, companyId: string, openingStockId
         line.gstPercent,
         index,
         companyId,
+        line.mrp,
       ],
     );
     if (!inserted.rows[0]) {
@@ -337,6 +344,21 @@ async function insertLines(client: PoolClient, companyId: string, openingStockId
     }
     if (inserted.rows[0].track_batch && !line.batchNo) throw new BadRequestException("batch number is required");
     if (inserted.rows[0].track_expiry && !line.expiryDate) throw new BadRequestException("expiry date is required");
+  }
+}
+
+async function assertCostWithinMrp(client: PoolClient, openingStockId: string): Promise<void> {
+  const result = await client.query<{ sort_order: number; name: string; unit_cost: string; mrp: string }>(
+    `SELECT l.sort_order, p.name, l.unit_cost::text, l.mrp::text
+     FROM opening_stock_lines l JOIN products p ON p.id = l.product_id
+     WHERE l.opening_stock_id = $1 AND l.mrp IS NOT NULL AND l.unit_cost > l.mrp
+     ORDER BY l.sort_order, l.id
+     LIMIT 1`,
+    [openingStockId],
+  );
+  const line = result.rows[0];
+  if (line) {
+    throw new BadRequestException(`Line ${line.sort_order + 1} (${line.name}): unit cost (${line.unit_cost}) exceeds MRP (${line.mrp})`);
   }
 }
 
@@ -364,6 +386,7 @@ type LineRow = {
   qty: string;
   base_qty: string;
   unit_cost: string;
+  mrp: string | null;
   hsn: string;
   gst_percent: string;
   sort_order: number;
@@ -377,6 +400,7 @@ type LotRow = {
   expiry_date: Date | string | null;
   qty_on_hand: string;
   unit_cost: string;
+  mrp: string | null;
   hsn: string;
   gst_percent: string;
 };
@@ -393,6 +417,7 @@ function toLine(row: LineRow): OpeningLine {
     qty: Number(row.qty),
     baseQty: Number(row.base_qty),
     unitCost: Number(row.unit_cost),
+    mrp: row.mrp === null ? null : Number(row.mrp),
     hsn: row.hsn,
     gstPercent: Number(row.gst_percent),
     sortOrder: row.sort_order,
@@ -408,6 +433,7 @@ function toLot(row: LotRow): StockLot {
     expiryDate: row.expiry_date ? day(row.expiry_date) : null,
     qtyOnHand: Number(row.qty_on_hand),
     unitCost: Number(row.unit_cost),
+    mrp: row.mrp === null ? null : Number(row.mrp),
     hsn: row.hsn,
     gstPercent: Number(row.gst_percent),
   };
@@ -418,7 +444,7 @@ function lineInputs(value: unknown): LineInput[] {
   return value.map((entry, index) => {
     const line = knownFields(
       objectBody(entry),
-      ["productId", "unitId", "qty", "unitCost", "hsn", "gstPercent", "batchNo", "expiryDate"],
+      ["productId", "unitId", "qty", "unitCost", "mrp", "hsn", "gstPercent", "batchNo", "expiryDate"],
       `lines[${index}]`,
     );
     return {
@@ -426,6 +452,7 @@ function lineInputs(value: unknown): LineInput[] {
       unitId: uuidField(line.unitId, "unitId"),
       qty: decimal(line.qty, "qty", 3, false),
       unitCost: decimal(line.unitCost, "unitCost", 2, true),
+      mrp: "mrp" in line && line.mrp !== null ? decimal(line.mrp, "mrp", 2, true) : null,
       hsn: "hsn" in line && line.hsn !== null ? hsnValue(line.hsn) : null,
       gstPercent: "gstPercent" in line ? gst(line.gstPercent) : null,
       batchNo: "batchNo" in line ? blankToNull(text(line.batchNo, "batchNo")) : null,

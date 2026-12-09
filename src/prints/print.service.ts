@@ -11,6 +11,8 @@ export type PrintLine = {
   qty: number;
   rate: number;
   discountAmount: number;
+  billDiscountShare: number;
+  mrp: number | null;
   gstPercent: number;
   taxableValue: number;
   cgstAmount: number;
@@ -48,6 +50,7 @@ export type PrintDocument = {
     stateName: string | null;
   };
   lines: PrintLine[];
+  discountAmount: number;
   taxableTotal: number;
   cgstTotal: number;
   sgstTotal: number;
@@ -117,6 +120,7 @@ type HeaderRow = {
   company_gstin: string | null;
   company_state_name: string;
   company_phone: string;
+  discount_amount: string;
   taxable_total: string;
   cgst_total: string;
   sgst_total: string;
@@ -143,7 +147,7 @@ export class PrintService {
          i.customer_state_code AS party_state_code, i.customer_state_name AS party_state_name,
          i.company_legal_name, i.company_address, i.company_state_code, i.company_gstin,
          co.state_name AS company_state_name, co.phone AS company_phone,
-         i.taxable_total, i.cgst_total, i.sgst_total, i.igst_total, i.round_off, i.grand_total
+         i.discount_amount, i.taxable_total, i.cgst_total, i.sgst_total, i.igst_total, i.round_off, i.grand_total
        FROM sale_invoices i
        JOIN company co ON co.id = i.company_id
        WHERE i.id = $1 AND i.company_id = $2`,
@@ -151,7 +155,7 @@ export class PrintService {
     );
     const lines = await this.lines(
       `SELECT l.product_name, l.sku, l.hsn, l.unit_name, u.code AS unit_code,
-         l.qty, l.rate, l.discount_amount, l.gst_percent,
+         l.qty, l.rate, l.discount_amount, l.bill_discount_share, round(sl.mrp * l.factor, 2) AS mrp, l.gst_percent,
          l.taxable_value, l.cgst_amount, l.sgst_amount, l.igst_amount, l.line_total,
          sl.batch_no, sl.expiry_date
        FROM sale_lines l
@@ -175,7 +179,7 @@ export class PrintService {
          n.customer_state_code AS party_state_code, n.customer_state_name AS party_state_name,
          n.company_legal_name, n.company_address, n.company_state_code, n.company_gstin,
          co.state_name AS company_state_name, co.phone AS company_phone,
-         n.taxable_total, n.cgst_total, n.sgst_total, n.igst_total, n.round_off, n.grand_total
+         0::numeric AS discount_amount, n.taxable_total, n.cgst_total, n.sgst_total, n.igst_total, n.round_off, n.grand_total
        FROM credit_notes n
        JOIN sale_invoices i ON i.id = n.sale_invoice_id
        JOIN company co ON co.id = n.company_id
@@ -184,7 +188,7 @@ export class PrintService {
     );
     const lines = await this.lines(
       `SELECT l.product_name, l.sku, l.hsn, l.unit_name, u.code AS unit_code,
-         l.qty, l.rate, l.discount_amount, l.gst_percent,
+         l.qty, l.rate, l.discount_amount, 0::numeric AS bill_discount_share, round(sl.mrp * l.factor, 2) AS mrp, l.gst_percent,
          l.taxable_value, l.cgst_amount, l.sgst_amount, l.igst_amount, l.line_total,
          sl.batch_no, sl.expiry_date
        FROM credit_note_lines l
@@ -209,7 +213,7 @@ export class PrintService {
          b.supplier_state_code AS party_state_code, b.supplier_state_name AS party_state_name,
          b.company_legal_name, b.company_address, b.company_state_code, b.company_gstin,
          co.state_name AS company_state_name, co.phone AS company_phone,
-         b.taxable_total, b.cgst_total, b.sgst_total, b.igst_total, b.round_off, b.grand_total
+         b.discount_amount, b.taxable_total, b.cgst_total, b.sgst_total, b.igst_total, b.round_off, b.grand_total
        FROM purchase_bills b
        JOIN company co ON co.id = b.company_id
        WHERE b.id = $1 AND b.company_id = $2`,
@@ -217,7 +221,7 @@ export class PrintService {
     );
     const lines = await this.lines(
       `SELECT l.product_name, l.sku, l.hsn, l.unit_name, u.code AS unit_code,
-         l.qty, l.rate, l.discount_amount, l.gst_percent,
+         l.qty, l.rate, l.discount_amount, l.bill_discount_share, l.mrp, l.gst_percent,
          l.taxable_value, l.cgst_amount, l.sgst_amount, l.igst_amount, l.line_total,
          l.batch_no, l.expiry_date
        FROM purchase_lines l
@@ -240,7 +244,7 @@ export class PrintService {
          n.supplier_state_code AS party_state_code, n.supplier_state_name AS party_state_name,
          n.company_legal_name, n.company_address, n.company_state_code, n.company_gstin,
          co.state_name AS company_state_name, co.phone AS company_phone,
-         n.taxable_total, n.cgst_total, n.sgst_total, n.igst_total, n.round_off, n.grand_total
+         0::numeric AS discount_amount, n.taxable_total, n.cgst_total, n.sgst_total, n.igst_total, n.round_off, n.grand_total
        FROM debit_notes n
        JOIN purchase_bills b ON b.id = n.purchase_bill_id
        JOIN company co ON co.id = n.company_id
@@ -249,7 +253,8 @@ export class PrintService {
     );
     const lines = await this.lines(
       `SELECT l.product_name, l.sku, l.hsn, l.unit_name, u.code AS unit_code,
-         l.qty, l.rate, l.discount_amount, l.gst_percent,
+         l.qty, l.rate, l.discount_amount, 0::numeric AS bill_discount_share,
+         round((src.mrp / src.factor) * l.factor, 2) AS mrp, l.gst_percent,
          l.taxable_value, l.cgst_amount, l.sgst_amount, l.igst_amount, l.line_total,
          src.batch_no, src.expiry_date
        FROM debit_note_lines l
@@ -322,6 +327,8 @@ export class PrintService {
       qty: Number(row.qty),
       rate: Number(row.rate),
       discountAmount: Number(row.discount_amount),
+      billDiscountShare: Number(row.bill_discount_share),
+      mrp: row.mrp === null ? null : Number(row.mrp),
       gstPercent: Number(row.gst_percent),
       taxableValue: Number(row.taxable_value),
       cgstAmount: Number(row.cgst_amount),
@@ -348,6 +355,7 @@ export class PrintService {
       company: company(row),
       party: party(row),
       lines,
+      discountAmount: Number(row.discount_amount),
       taxableTotal: Number(row.taxable_total),
       cgstTotal: Number(row.cgst_total),
       sgstTotal: Number(row.sgst_total),

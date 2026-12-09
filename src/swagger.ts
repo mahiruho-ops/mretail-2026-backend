@@ -55,7 +55,7 @@ const bodies: Record<string, unknown> = {
   "POST /companies/{companyId}/opening-stocks": {
     docDate: "2026-11-30",
     note: "stock on go-live day",
-    lines: [{ productId: ID, unitId: ID, qty: 100, unitCost: 1.5, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
+    lines: [{ productId: ID, unitId: ID, qty: 100, unitCost: 1.5, mrp: 2.5, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
   },
   "PATCH /companies/{companyId}/opening-stocks/{id}": {
     docDate: "2026-11-30",
@@ -66,8 +66,9 @@ const bodies: Record<string, unknown> = {
     docDate: "2026-11-30",
     note: "supplier bill KPD/1182",
     taxMode: "exclusive",
+    discountAmount: 20,
     creditToApply: 0,
-    lines: [{ productId: ID, unitId: ID, qty: 10, rate: 100, discountAmount: 0, gstPercent: 12, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
+    lines: [{ productId: ID, unitId: ID, qty: 10, rate: 100, discountAmount: 0, mrp: 150, gstPercent: 12, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
     payments: [{ mode: "bank", amount: 500 }],
   },
   "PATCH /companies/{companyId}/purchase-bills/{id}": { payments: [{ mode: "upi", amount: 1120 }] },
@@ -87,6 +88,7 @@ const bodies: Record<string, unknown> = {
     staffId: ID,
     docDate: "2026-11-30",
     saleType: "retail",
+    discountAmount: 4,
     creditToApply: 0,
     lines: [
       { productId: ID, unitId: ID, qty: 2, rate: 112, discountAmount: 0 },
@@ -172,6 +174,9 @@ const product = object(
     gstPercent,
     trackBatch: { ...flag("physical only; cannot be turned on once the product is on a document"), default: false },
     trackExpiry: { ...flag("physical only; cannot be turned on once the product is on a document"), default: false },
+    servicePrice: nullable(
+      amount("service only: default selling rate that POS pre-fills, up to 2 decimals. Editable even after use. Cleared when an unused service becomes physical"),
+    ),
     isActive: flag("patch only"),
   },
   ["type", "name", "sku", "unitId", "hsn", "gstPercent"],
@@ -201,7 +206,8 @@ const openingLine = object(
     productId: id("physical product"),
     unitId: id("the product base unit or a unit derived from it"),
     qty,
-    unitCost: amount("cost per line unit"),
+    unitCost: amount("cost per line unit; at most mrp"),
+    mrp: nullable(amount("printed MRP including GST per line unit; null for loose items. Sales from this lot cannot exceed it")),
     hsn: { ...hsn, description: "defaults to the product HSN" },
     gstPercent: { ...gstPercent, description: "defaults to the product GST" },
     batchNo: text("required when the product tracks batches"),
@@ -218,6 +224,9 @@ const purchaseLine = object(
     qty,
     rate: amount("per line unit; 0 for a free item"),
     discountAmount: amount("line discount in rupees, at most qty * rate"),
+    mrp: nullable(
+      amount("printed MRP including GST per line unit; null for loose items. The line total after both discounts and GST cannot exceed qty * mrp"),
+    ),
     hsn: { ...hsn, description: "defaults to the product HSN" },
     gstPercent: { ...gstPercent, description: "defaults to the product GST" },
     batchNo: text("required when the product tracks batches"),
@@ -231,6 +240,10 @@ const purchaseBill = object(
     docDate: day(),
     taxMode: { ...taxMode, default: "exclusive" },
     note: text(),
+    discountAmount: {
+      ...amount("bill discount in rupees, before GST; split across lines in proportion to their value after line discounts. At most that subtotal"),
+      default: 0,
+    },
     creditToApply: amount("supplier credit from debit notes to use on this bill"),
     lines: list(purchaseLine),
     payments: list(money),
@@ -261,7 +274,7 @@ const saleLine = object(
     productId: id("active product"),
     unitId: id("the product base unit or a unit derived from it"),
     qty,
-    rate: amount("per line unit; 0 for a free item"),
+    rate: amount("per line unit; 0 for a free item. With a lot MRP, the line total after both discounts and GST cannot exceed it"),
     discountAmount: amount("line discount in rupees, at most qty * rate; split across lots"),
     gstPercent: { ...gstPercent, description: "defaults to the lot GST for goods or the product GST for a service" },
     lotId: id("required for batch-tracked products; otherwise stock is taken from the nearest unexpired expiry"),
@@ -276,6 +289,10 @@ const saleInvoice = object(
     saleType: { ...choice(["retail", "wholesale"]), default: "retail" },
     taxMode: { ...taxMode, description: "defaults to the shop setting for the sale type" },
     note: text(),
+    discountAmount: {
+      ...amount("bill discount in rupees, before GST; split across lines in proportion to their value after line discounts. At most that subtotal"),
+      default: 0,
+    },
     creditToApply: amount("customer credit from credit notes; for the Cash customer only same-day credit"),
     lines: list(saleLine),
     receipts: list(money),
@@ -332,6 +349,215 @@ const schemas: Record<string, Schema> = {
   "POST /companies/{companyId}/credit-notes": creditNote,
   "PATCH /companies/{companyId}/credit-notes/{id}": partial(creditNote, `${docLock} lines replaces all lines.`, ["saleInvoiceId"]),
 };
+
+const out = (properties: Record<string, Schema>): Schema => ({ type: "object", properties });
+const str: Schema = { type: "string" };
+const num: Schema = { type: "number" };
+const bool: Schema = { type: "boolean" };
+const optStr = nullable(str);
+const optNum = nullable(num);
+const lineMrp = nullable({ type: "number", description: "GST-inclusive MRP per line unit; null when the lot or line has none" });
+const docStatus = choice(["draft", "posted"]);
+const supplyType = nullable(choice(["intra", "inter"], "set at post"));
+const page = (item: Schema): Schema => out({ items: list(item), total: num, limit: num, offset: num });
+const money4 = { taxableValue: num, cgstAmount: num, sgstAmount: num, igstAmount: num, lineTotal: num };
+const docTotals = { taxableTotal: num, cgstTotal: num, sgstTotal: num, igstTotal: num, roundOff: num, grandTotal: num };
+const docHeader = { id: str, status: docStatus, docNo: optStr, docDate: str, fy: optStr, taxMode, supplyType, note: str };
+const voucherOut = out({ id: str, status: docStatus, docNo: optStr, docDate: str, mode, amount: num, note: str });
+
+const productOut = out({
+  id: str,
+  type: choice(["physical", "service"]),
+  name: str,
+  sku: str,
+  unitId: str,
+  hsn: str,
+  gstPercent: num,
+  trackBatch: bool,
+  trackExpiry: bool,
+  servicePrice: nullable({ type: "number", description: "service only; default line rate" }),
+  nextLotMrp: nullable({ type: "number", description: "MRP per base unit, 4 decimals as on the lot, of the lot a sale would pick next (earliest unexpired expiry, then oldest); null for services, no stock, or no MRP" }),
+  isActive: bool,
+  createdAt: str,
+  updatedAt: str,
+  usedOnDocs: bool,
+  qtyOnHand: optNum,
+  sellableQty: optNum,
+  lotCount: optNum,
+  hasExpiredLot: nullable(bool),
+  hasExpiringSoonLot: nullable(bool),
+});
+const lotMrp = nullable({ type: "number", description: "GST-inclusive MRP per base unit, 4 decimals; null when the source line had none" });
+const lotOut = out({
+  id: str,
+  productId: str,
+  productName: str,
+  sku: str,
+  unitName: str,
+  batchNo: optStr,
+  expiryDate: optStr,
+  qtyOnHand: num,
+  unitCost: num,
+  mrp: lotMrp,
+  hsn: str,
+  gstPercent: num,
+  expiryStatus: choice(["expired", "expiring_soon", "valid"]),
+  sourceType: choice(["purchase_bill", "opening_stock"]),
+  sourceId: str,
+  sourceDocNo: str,
+  sourceDocDate: str,
+});
+const docLot = (sourceLine: string) =>
+  out({ id: str, productId: str, [sourceLine]: str, batchNo: optStr, expiryDate: optStr, qtyOnHand: num, unitCost: num, mrp: lotMrp, hsn: str, gstPercent: num });
+const openingStockOut = out({
+  id: str,
+  status: docStatus,
+  docNo: optStr,
+  docDate: str,
+  fy: optStr,
+  note: str,
+  createdBy: str,
+  postedBy: optStr,
+  postedAt: optStr,
+  createdAt: str,
+  updatedAt: str,
+  lines: list(
+    out({
+      id: str,
+      productId: str,
+      batchNo: optStr,
+      expiryDate: optStr,
+      unitId: str,
+      unitName: str,
+      factor: num,
+      qty: num,
+      baseQty: num,
+      unitCost: num,
+      mrp: lineMrp,
+      hsn: str,
+      gstPercent: num,
+      sortOrder: num,
+    }),
+  ),
+  lots: list(docLot("openingStockLineId")),
+});
+const billDiscount = { type: "number", description: "bill discount in rupees, split across lines as billDiscountShare" };
+const share = { type: "number", description: "this line's part of the header discountAmount" };
+const itemLine = (extra: Record<string, Schema>) =>
+  out({
+    id: str,
+    productName: str,
+    sku: str,
+    unitName: str,
+    factor: num,
+    qty: num,
+    baseQty: num,
+    rate: num,
+    discountAmount: num,
+    ...extra,
+    hsn: str,
+    gstPercent: num,
+    ...money4,
+    sortOrder: num,
+  });
+const purchaseBillOut = out({
+  ...docHeader,
+  supplierId: str,
+  supplierName: str,
+  discountAmount: billDiscount,
+  creditToApply: num,
+  ...docTotals,
+  lines: list(itemLine({ productId: str, batchNo: optStr, expiryDate: optStr, unitId: str, billDiscountShare: share, mrp: lineMrp })),
+  payments: list(voucherOut),
+  lots: list(docLot("purchaseLineId")),
+});
+const saleInvoiceOut = out({
+  ...docHeader,
+  customerId: str,
+  customerName: str,
+  staffId: optStr,
+  staffName: optStr,
+  saleType: choice(["retail", "wholesale"]),
+  discountAmount: billDiscount,
+  creditToApply: num,
+  ...docTotals,
+  lines: list(itemLine({ productId: str, lotId: optStr, batchNo: optStr, expiryDate: optStr, billDiscountShare: share, mrp: lineMrp })),
+  receipts: list(voucherOut),
+});
+const noteDiscount = { type: "number", description: "the source line's discount plus its bill-discount share, in proportion to qty" };
+const creditNoteOut = out({
+  ...docHeader,
+  saleInvoiceId: str,
+  saleInvoiceDocNo: optStr,
+  customerId: str,
+  customerName: str,
+  ...docTotals,
+  lines: list(itemLine({ saleLineId: str, discountAmount: noteDiscount })),
+});
+const debitNoteOut = out({
+  ...docHeader,
+  purchaseBillId: str,
+  purchaseBillDocNo: optStr,
+  supplierId: str,
+  supplierName: str,
+  ...docTotals,
+  lines: list(itemLine({ purchaseLineId: str, discountAmount: noteDiscount })),
+});
+const printParty = out({ name: str, gstin: optStr, address: str, stateCode: optStr, stateName: optStr });
+const printOut = out({
+  kind: choice(["sale_invoice", "credit_note", "purchase_bill", "debit_note"]),
+  id: str,
+  docNo: str,
+  docDate: str,
+  taxMode,
+  supplyType: choice(["intra", "inter"]),
+  saleType: nullable(choice(["retail", "wholesale"])),
+  note: str,
+  sourceDocNo: optStr,
+  staffName: optStr,
+  company: out({ legalName: str, gstin: str, address: str, stateCode: str, stateName: str, phone: str }),
+  party: printParty,
+  lines: list(
+    out({
+      productName: str,
+      sku: str,
+      hsn: str,
+      unitName: str,
+      unitCode: str,
+      qty: num,
+      rate: num,
+      discountAmount: num,
+      billDiscountShare: { type: "number", description: "0 on credit and debit notes" },
+      mrp: lineMrp,
+      gstPercent: num,
+      ...money4,
+      batchNo: optStr,
+      expiryDate: optStr,
+    }),
+  ),
+  discountAmount: { type: "number", description: "bill discount; 0 on credit and debit notes" },
+  ...docTotals,
+});
+
+const responses: Record<string, Schema> = {
+  "GET /companies/{companyId}/products": page(productOut),
+  "GET /companies/{companyId}/stock/lots": page(lotOut),
+};
+const crud = (route: string, schema: Schema, postRoute = true) => {
+  responses[`GET ${route}/{id}`] = schema;
+  responses[`POST ${route}`] = schema;
+  responses[`PATCH ${route}/{id}`] = schema;
+  if (postRoute) responses[`POST ${route}/{id}/post`] = schema;
+};
+crud("/companies/{companyId}/products", productOut, false);
+crud("/companies/{companyId}/opening-stocks", openingStockOut);
+crud("/companies/{companyId}/purchase-bills", purchaseBillOut);
+crud("/companies/{companyId}/sale-invoices", saleInvoiceOut);
+crud("/companies/{companyId}/credit-notes", creditNoteOut);
+crud("/companies/{companyId}/debit-notes", debitNoteOut);
+for (const doc of ["sale-invoices", "credit-notes", "purchase-bills", "debit-notes"]) {
+  responses[`GET /companies/{companyId}/${doc}/{id}/print`] = printOut;
+}
 
 type Query = { name: string; description: string; type?: "string" | "integer" | "boolean" };
 
@@ -467,6 +693,11 @@ function describe(document: OpenAPIObject, prefix: string): void {
         operation.requestBody = { required: true, content: { "application/json": { schema: schemas[key] ?? { type: "object" }, example } } };
       } else if (method === "post") {
         delete operation.requestBody;
+      }
+      const response = responses[key];
+      if (response) {
+        const code = Object.keys(operation.responses ?? {}).find((status) => status.startsWith("2")) ?? (method === "post" ? "201" : "200");
+        operation.responses = { ...operation.responses, [code]: { description: "OK", content: { "application/json": { schema: response } } } };
       }
     }
   }

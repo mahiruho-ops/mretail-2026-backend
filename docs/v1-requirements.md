@@ -11,6 +11,7 @@ A company is one shop and one GSTIN. A user may own more than one shop. Source o
 - Physical product flags: track batch, track expiry. Each flag is independent.
 - Batch number is required only when the product tracks batches. Expiry is required only when it tracks expiry.
 - Service: no batch, no expiry, no stock. GST % comes from the product default.
+- A service may carry a default price (`servicePrice`) that the counter screen fills into the line rate; the line rate can still be edited. It stays editable after the service is used. A physical product has no service price, and an unused service turned physical loses it.
 - Once a product is used on a document, its type and base unit are fixed, and batch or expiry tracking cannot be turned on.
 
 ## Units
@@ -24,7 +25,12 @@ A company is one shop and one GSTIN. A user may own more than one shop. Source o
 
 Physical stock is held in lots, in the product base unit. On-hand of a product is the sum of its lot quantities.
 
-A lot is created by a purchase line or by an opening-stock entry. A lot stores: product, batch number, expiry, qty on hand, cost, HSN, GST %.
+A lot is created by a purchase line or by an opening-stock entry. A lot stores: product, batch number, expiry, qty on hand, cost, MRP, HSN, GST %.
+
+- MRP is the printed maximum retail price, GST included. It is optional: loose items and lots made before v1.1 have none and are not capped.
+- MRP is typed per line unit on the purchase or opening-stock line and kept on the lot per base unit to 4 decimals, so a box of 12 at ₹100 is 8.3333 a piece and 12 pieces still cap at ₹100.00.
+- A purchase line's total after the line discount, its share of the bill discount, and GST cannot exceed qty × MRP. An opening-stock unit cost cannot exceed its MRP.
+- A sale line's total after both discounts and GST cannot exceed its base qty × the lot MRP. This is checked at draft save and again at post.
 
 - Same batch number bought twice stays two lots when cost, GST %, or expiry differ. Lots are never merged.
 - Opening stock is a hand-entered lot with the same fields. It has no supplier and no payable.
@@ -101,7 +107,7 @@ Posted documents are immutable. A draft can be edited and deleted. Stock and bal
 - Selling price is entered on the line. It is not copied from the lot cost.
 - GST % is copied from the lot. The user may override it on the line. A service line uses the product default and may be overridden.
 - HSN is copied from the lot for goods, and from the product for a service.
-- Lots for a product that does not track batches are picked when the draft is saved. If another sale uses up a picked lot before this one posts, post moves the missing quantity to other lots only when HSN, GST %, tax split, and total stay the same. Otherwise post asks the user to save the draft again, which re-picks lots and shows the new figures.
+- Lots for a product that does not track batches are picked when the draft is saved. If another sale uses up a picked lot before this one posts, post moves the missing quantity to other lots only when HSN, GST %, tax split, and total stay the same. Otherwise post asks the user to save the draft again, which re-picks lots and shows the new figures. Post never moves quantity to a lot whose MRP is below the line's price; when only such lots are left, post answers 409 and the user reviews the rate.
 
 ### Purchase bill
 
@@ -117,6 +123,7 @@ Posted documents are immutable. A draft can be edited and deleted. Stock and bal
 - Returned qty cannot exceed the qty still on that lot.
 - The same document covers a goods return and a price or tax cut. A price cut has qty 0, so stock does not move. Only a price cut carries an `amount`; a return is valued from the original line.
 - Returns and price cuts on one original line together cannot exceed that line's value.
+- A return takes back its part of the line discount and of the bill-discount share, so it refunds the price actually charged.
 - A return of a free (rate 0) line moves stock at zero value. A price cut must carry value.
 - A return after the invoice was fully paid leaves a credit on the customer (or supplier). That credit is adjusted on a later invoice. There is no cash-refund document in v1.
 
@@ -124,8 +131,12 @@ Posted documents are immutable. A draft can be edited and deleted. Stock and bal
 
 Line discount is an amount, taken off before tax. Round-off is on the invoice total, to the nearest rupee.
 
-- Exclusive: taxable = qty × rate − discount. Tax = taxable × GST %.
-- Inclusive: gross = qty × rate − discount. Taxable = gross / (1 + GST %). Tax = gross − taxable.
+A sale invoice or purchase bill may also carry a bill discount (`discountAmount`), also taken off before tax. It cannot exceed the sum of line nets (qty × rate − line discount). It is split across lines in proportion to their nets, using rounded running totals, so the shares add up to the bill discount to the paisa and a free line gets none. Each line keeps its share (`billDiscountShare`).
+
+- Net = qty × rate − line discount − bill-discount share.
+- Exclusive: taxable = net. Tax = taxable × GST %.
+- Inclusive: taxable = net / (1 + GST %). Tax = net − taxable.
+- A purchase lot's cost is its taxable value per base unit, so it reflects the bill discount.
 - Intra-state: CGST and SGST are each half of the tax.
 - Inter-state: IGST is the full tax.
 
