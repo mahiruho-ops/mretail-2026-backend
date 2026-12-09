@@ -409,7 +409,7 @@ async function insertLines(client: PoolClient, companyId: string, noteId: string
        )
        SELECT $1, pl.id, pl.unit_id, pl.unit_name, pl.factor, $4, round($4 * pl.factor, 3), pl.rate,
          CASE WHEN $4 = 0 THEN 0
-              ELSE LEAST(round(pl.discount_amount * $4 / pl.qty, 2), floor(pl.rate * $4 * 100) / 100) END,
+              ELSE LEAST(round((pl.discount_amount + pl.bill_discount_share) * $4 / pl.qty, 2), floor(pl.rate * $4 * 100) / 100) END,
          pl.hsn, pl.gst_percent, pl.product_name, pl.sku,
          CASE
            WHEN $4 > 0 THEN 0.01

@@ -6,6 +6,9 @@ import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
 import { takeNumbers } from "../common/series";
 import { addDateRange, likePattern } from "../common/query";
+import { taxLines } from "../common/bill-discount";
+
+const billFields = ["supplierId", "docDate", "taxMode", "note", "discountAmount", "creditToApply", "lines", "payments"];
 
 type LineInput = {
   productId: string;
@@ -13,6 +16,7 @@ type LineInput = {
   qty: number;
   rate: number;
   discountAmount: number;
+  mrp: number | null;
   hsn: string | null;
   gstPercent: number | null;
   batchNo: string | null;
@@ -40,6 +44,8 @@ export type PurchaseLine = {
   baseQty: number;
   rate: number;
   discountAmount: number;
+  billDiscountShare: number;
+  mrp: number | null;
   hsn: string;
   gstPercent: number;
   taxableValue: number;
@@ -68,6 +74,7 @@ export type PurchaseLot = {
   expiryDate: string | null;
   qtyOnHand: number;
   unitCost: number;
+  mrp: number | null;
   hsn: string;
   gstPercent: number;
 };
@@ -83,6 +90,7 @@ export type PurchaseBill = {
   taxMode: "inclusive" | "exclusive";
   supplyType: "intra" | "inter" | null;
   note: string;
+  discountAmount: number;
   creditToApply: number;
   taxableTotal: number;
   cgstTotal: number;
@@ -170,11 +178,12 @@ export class PurchaseBillService {
 
   async create(userId: string, companyId: string, body: unknown): Promise<PurchaseBill> {
     await this.membership.requireOwner(userId, companyId);
-    const input = knownFields(objectBody(body), ["supplierId", "docDate", "taxMode", "note", "creditToApply", "lines", "payments"]);
+    const input = knownFields(objectBody(body), billFields);
     const supplierId = uuidField(input.supplierId, "supplierId");
     const docDate = isoDate(input.docDate, "docDate");
     const taxMode = "taxMode" in input ? taxModeOf(input.taxMode) : "exclusive";
     const note = "note" in input ? text(input.note, "note") : "";
+    const discountAmount = "discountAmount" in input ? money(input.discountAmount, "discountAmount", true) : 0;
     const creditToApply = "creditToApply" in input ? money(input.creditToApply, "creditToApply", true) : 0;
     const lines = "lines" in input ? lineInputs(input.lines) : [];
     const payments = "payments" in input ? paymentInputs(input.payments) : [];
@@ -183,14 +192,15 @@ export class PurchaseBillService {
       await client.query("BEGIN");
       await assertSupplier(client, companyId, supplierId);
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO purchase_bills (company_id, supplier_id, doc_date, tax_mode, note, credit_to_apply, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-        [companyId, supplierId, docDate, taxMode, note, creditToApply, userId],
+        `INSERT INTO purchase_bills (company_id, supplier_id, doc_date, tax_mode, note, discount_amount, credit_to_apply, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+        [companyId, supplierId, docDate, taxMode, note, discountAmount, creditToApply, userId],
       );
       await insertLines(client, companyId, inserted.rows[0].id, lines);
       await insertPayments(client, companyId, inserted.rows[0].id, userId, docDate, payments);
       await assertNotExpired(client, inserted.rows[0].id);
       await recalculate(client, inserted.rows[0].id);
+      await assertWithinMrp(client, inserted.rows[0].id);
       await client.query("COMMIT");
       return this.hydrate(companyId, inserted.rows[0].id);
     } catch (error) {
@@ -203,7 +213,7 @@ export class PurchaseBillService {
 
   async update(userId: string, companyId: string, id: string, body: unknown): Promise<PurchaseBill> {
     await this.membership.requireOwner(userId, companyId);
-    const input = knownFields(objectBody(body), ["supplierId", "docDate", "taxMode", "note", "creditToApply", "lines", "payments"]);
+    const input = knownFields(objectBody(body), billFields);
     const client = await this.database.pool.connect();
     try {
       await client.query("BEGIN");
@@ -222,6 +232,9 @@ export class PurchaseBillService {
       if ("note" in input) {
         await client.query("UPDATE purchase_bills SET note = $2 WHERE id = $1", [id, text(input.note, "note")]);
       }
+      if ("discountAmount" in input) {
+        await client.query("UPDATE purchase_bills SET discount_amount = $2 WHERE id = $1", [id, money(input.discountAmount, "discountAmount", true)]);
+      }
       if ("creditToApply" in input) {
         await client.query("UPDATE purchase_bills SET credit_to_apply = $2 WHERE id = $1", [id, money(input.creditToApply, "creditToApply", true)]);
       }
@@ -234,10 +247,11 @@ export class PurchaseBillService {
         const bill = await client.query<{ doc_date: Date | string }>("SELECT doc_date FROM purchase_bills WHERE id = $1", [id]);
         await insertPayments(client, companyId, id, userId, day(bill.rows[0].doc_date), paymentInputs(input.payments));
       }
-      const touched = ["supplierId", "docDate", "taxMode", "note", "creditToApply", "lines", "payments"].some((key) => key in input);
+      const touched = billFields.some((key) => key in input);
       if (!touched) throw new BadRequestException("No fields to update");
       await assertNotExpired(client, id);
       await recalculate(client, id);
+      await assertWithinMrp(client, id);
       await client.query("UPDATE purchase_bills SET updated_at = now() WHERE id = $1", [id]);
       await client.query("COMMIT");
       return this.hydrate(companyId, header.id);
@@ -289,6 +303,7 @@ export class PurchaseBillService {
       await assertSupplier(client, companyId, header.supplier_id);
       await assertNotExpired(client, id);
       await recalculate(client, id);
+      await assertWithinMrp(client, id);
       const due = await client.query<{ over: boolean; credit: string; supplier_id: string }>(
         `SELECT
            (credit_to_apply + COALESCE((SELECT SUM(amount) FROM payments WHERE purchase_bill_id = b.id), 0)) > grand_total AS over,
@@ -299,11 +314,11 @@ export class PurchaseBillService {
       if (due.rows[0].over) throw new BadRequestException("payment exceeds the bill due");
       await client.query(
         `INSERT INTO stock_lots (
-           company_id, product_id, purchase_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, hsn, gst_percent
+           company_id, product_id, purchase_line_id, batch_no, expiry_date, qty_on_hand, unit_cost, mrp, hsn, gst_percent
          )
          SELECT $2, product_id, id, batch_no, expiry_date, base_qty,
            CASE WHEN base_qty = 0 THEN 0 ELSE round(taxable_value / base_qty, 2) END,
-           hsn, gst_percent
+           round(mrp / factor, 4), hsn, gst_percent
          FROM purchase_lines WHERE purchase_bill_id = $1`,
         [id, companyId],
       );
@@ -408,6 +423,7 @@ export class PurchaseBillService {
       taxMode: row.tax_mode,
       supplyType: row.supply_type,
       note: row.note,
+      discountAmount: Number(row.discount_amount),
       creditToApply: Number(row.credit_to_apply),
       taxableTotal: Number(row.taxable_total),
       cgstTotal: Number(row.cgst_total),
@@ -423,56 +439,40 @@ export class PurchaseBillService {
 }
 
 async function recalculate(client: PoolClient, billId: string): Promise<void> {
-  await client.query(
-    `WITH ctx AS (
-       SELECT b.tax_mode,
-         CASE WHEN s.state_code IS NULL OR trim(s.state_code) = trim(c.state_code) THEN true ELSE false END AS intra
-       FROM purchase_bills b
-       JOIN suppliers s ON s.id = b.supplier_id
-       JOIN company c ON c.id = b.company_id
-       WHERE b.id = $1
-     ),
-     gross AS (
-       SELECT l.id, l.gst_percent, round(l.qty * l.rate - l.discount_amount, 2) AS gross, ctx.tax_mode, ctx.intra
-       FROM purchase_lines l CROSS JOIN ctx
-       WHERE l.purchase_bill_id = $1
-     ),
-     taxed AS (
-       SELECT id, intra,
-         CASE WHEN tax_mode = 'exclusive' THEN gross ELSE round(gross / (1 + gst_percent / 100), 2) END AS taxable,
-         CASE WHEN tax_mode = 'exclusive' THEN round(gross * gst_percent / 100, 2)
-              ELSE gross - round(gross / (1 + gst_percent / 100), 2) END AS tax
-       FROM gross
-     )
-     UPDATE purchase_lines l
-     SET taxable_value = t.taxable,
-       cgst_amount = CASE WHEN t.intra THEN round(t.tax / 2, 2) ELSE 0 END,
-       sgst_amount = CASE WHEN t.intra THEN t.tax - round(t.tax / 2, 2) ELSE 0 END,
-       igst_amount = CASE WHEN t.intra THEN 0 ELSE t.tax END,
-       line_total = t.taxable + t.tax
-     FROM taxed t
-     WHERE l.id = t.id`,
+  await taxLines(
+    client,
+    {
+      header: "purchase_bills",
+      lines: "purchase_lines",
+      foreignKey: "purchase_bill_id",
+      context: `
+        SELECT b.tax_mode, b.discount_amount AS bill_discount,
+          CASE WHEN s.state_code IS NULL OR trim(s.state_code) = trim(c.state_code) THEN true ELSE false END AS intra
+        FROM purchase_bills b
+        JOIN suppliers s ON s.id = b.supplier_id
+        JOIN company c ON c.id = b.company_id
+        WHERE b.id = $1`,
+    },
+    billId,
+  );
+}
+
+// MRP is GST-inclusive, so the cap is on the line total after both discounts and tax.
+async function assertWithinMrp(client: PoolClient, billId: string): Promise<void> {
+  const result = await client.query<{ sort_order: number; product_name: string; line_total: string; cap: string; mrp: string }>(
+    `SELECT sort_order, product_name, line_total::text, round(qty * mrp, 2)::text AS cap, mrp::text
+     FROM purchase_lines
+     WHERE purchase_bill_id = $1 AND mrp IS NOT NULL AND line_total > round(qty * mrp, 2)
+     ORDER BY sort_order, id
+     LIMIT 1`,
     [billId],
   );
-  await client.query(
-    `UPDATE purchase_bills b
-     SET taxable_total = t.taxable,
-       cgst_total = t.cgst,
-       sgst_total = t.sgst,
-       igst_total = t.igst,
-       round_off = round(t.line_total, 0) - t.line_total,
-       grand_total = round(t.line_total, 0)
-     FROM (
-       SELECT COALESCE(SUM(taxable_value), 0) AS taxable,
-         COALESCE(SUM(cgst_amount), 0) AS cgst,
-         COALESCE(SUM(sgst_amount), 0) AS sgst,
-         COALESCE(SUM(igst_amount), 0) AS igst,
-         COALESCE(SUM(line_total), 0) AS line_total
-       FROM purchase_lines WHERE purchase_bill_id = $1
-     ) t
-     WHERE b.id = $1`,
-    [billId],
-  );
+  const line = result.rows[0];
+  if (line) {
+    throw new BadRequestException(
+      `Line ${line.sort_order + 1} (${line.product_name}): purchase total including GST (${line.line_total}) exceeds MRP cap (${line.cap}, MRP ${line.mrp}/unit)`,
+    );
+  }
 }
 
 async function unappliedCredit(client: PoolClient, companyId: string, supplierId: string): Promise<number> {
@@ -531,17 +531,17 @@ async function insertLines(client: PoolClient, companyId: string, billId: string
       `WITH inserted AS (
          INSERT INTO purchase_lines (
            purchase_bill_id, product_id, batch_no, expiry_date, unit_id, unit_name, factor,
-           qty, base_qty, rate, discount_amount, hsn, gst_percent, product_name, sku, sort_order
+           qty, base_qty, rate, discount_amount, mrp, hsn, gst_percent, product_name, sku, sort_order
          )
          SELECT $1, p.id, $4, $5, u.id, u.name, u.factor,
-           $6, round($6 * u.factor, 3), $7, $8, COALESCE($9, p.hsn), COALESCE($10, p.gst_percent), p.name, p.sku, $11
+           $6, round($6 * u.factor, 3), $7, $8, $13, COALESCE($9, p.hsn), COALESCE($10, p.gst_percent), p.name, p.sku, $11
          FROM products p
          JOIN units u ON u.id = $3 AND u.company_id = p.company_id
          WHERE p.id = $2 AND p.company_id = $12 AND p.type = 'physical' AND p.is_active
          RETURNING product_id
        )
        SELECT p.track_batch, p.track_expiry FROM inserted JOIN products p ON p.id = inserted.product_id`,
-      [billId, line.productId, line.unitId, line.batchNo, line.expiryDate, line.qty, line.rate, line.discountAmount, line.hsn, line.gstPercent, index, companyId],
+      [billId, line.productId, line.unitId, line.batchNo, line.expiryDate, line.qty, line.rate, line.discountAmount, line.hsn, line.gstPercent, index, companyId, line.mrp],
     );
     if (!inserted.rows[0]) throw new BadRequestException("line needs an active physical product and a unit of this shop");
     if (inserted.rows[0].track_batch && !line.batchNo) throw new BadRequestException("batch number is required");
@@ -585,6 +585,8 @@ function toLine(row: Record<string, unknown>): PurchaseLine {
     baseQty: Number(row.base_qty),
     rate: Number(row.rate),
     discountAmount: Number(row.discount_amount),
+    billDiscountShare: Number(row.bill_discount_share),
+    mrp: row.mrp === null ? null : Number(row.mrp),
     hsn: String(row.hsn),
     gstPercent: Number(row.gst_percent),
     taxableValue: Number(row.taxable_value),
@@ -617,6 +619,7 @@ function toLot(row: Record<string, unknown>): PurchaseLot {
     expiryDate: row.expiry_date ? day(row.expiry_date as Date | string) : null,
     qtyOnHand: Number(row.qty_on_hand),
     unitCost: Number(row.unit_cost),
+    mrp: row.mrp === null ? null : Number(row.mrp),
     hsn: String(row.hsn),
     gstPercent: Number(row.gst_percent),
   };
@@ -627,7 +630,7 @@ function lineInputs(value: unknown): LineInput[] {
   return value.map((entry, index) => {
     const line = knownFields(
       objectBody(entry),
-      ["productId", "unitId", "qty", "rate", "discountAmount", "hsn", "gstPercent", "batchNo", "expiryDate"],
+      ["productId", "unitId", "qty", "rate", "discountAmount", "mrp", "hsn", "gstPercent", "batchNo", "expiryDate"],
       `lines[${index}]`,
     );
     const qty = decimal(line.qty, "qty", 3, false);
@@ -640,6 +643,7 @@ function lineInputs(value: unknown): LineInput[] {
       qty,
       rate,
       discountAmount,
+      mrp: "mrp" in line && line.mrp !== null ? money(line.mrp, "mrp", true) : null,
       hsn: "hsn" in line && line.hsn !== null ? hsnValue(line.hsn) : null,
       gstPercent: "gstPercent" in line ? gst(line.gstPercent) : null,
       batchNo: "batchNo" in line ? blankToNull(text(line.batchNo, "batchNo")) : null,

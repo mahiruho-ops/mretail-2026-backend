@@ -92,11 +92,12 @@ Creating a company inserts base units `piece`, `kg`, and `ltr` for that company.
 | gst_percent | numeric(4,2) | Not null. |
 | track_batch | boolean | Not null, default false. |
 | track_expiry | boolean | Not null, default false. |
+| service_price | numeric(14,2) | Null allowed, zero or greater. Default line rate for a service; stays editable after use. |
 | is_active | boolean | Not null, default true. |
 | created_at | timestamptz | Not null. |
 | updated_at | timestamptz | Not null. |
 
-Check: a service has `track_batch` and `track_expiry` false.
+Check: a service has `track_batch` and `track_expiry` false. Only a service has `service_price`.
 
 Once a product is on any opening-stock, purchase, or sale line, draft or posted, `type` and `unit_id` cannot change and `track_batch` and `track_expiry` cannot be turned on. They can be turned off.
 
@@ -189,7 +190,8 @@ Deleted with a draft header.
 | factor | numeric(14,3) | Not null. Copied from the unit. |
 | qty | numeric(14,3) | Not null, greater than 0. Quantity in `unit_id`. |
 | base_qty | numeric(14,3) | Not null. `round(qty * factor, 3)`. Stock quantity. |
-| unit_cost | numeric(14,2) | Not null, zero or greater. Cost per entered unit. |
+| unit_cost | numeric(14,2) | Not null, zero or greater. Cost per entered unit. The API requires it to be at most `mrp`. |
+| mrp | numeric(14,2) | Null allowed, zero or greater. GST-inclusive MRP per entered unit. |
 | hsn | text | Not null. |
 | gst_percent | numeric(4,2) | Not null. |
 | sort_order | integer | Not null. |
@@ -207,11 +209,12 @@ Deleted with a draft header.
 | expiry_date | date | Null allowed. |
 | qty_on_hand | numeric(14,3) | Not null, zero or greater. |
 | unit_cost | numeric(14,2) | Not null, zero or greater. Cost per base unit. |
+| mrp | numeric(14,4) | Null allowed, zero or greater. MRP per base unit: source line `round(mrp / factor, 4)`. A sale line from this lot cannot total more than `round(base_qty * mrp, 2)`. |
 | hsn | text | Not null. |
 | gst_percent | numeric(4,2) | Not null. The rate copied onto a sale unless the sale line overrides it. |
 | created_at | timestamptz | Not null. |
 
-Check: exactly one of `purchase_line_id` and `opening_stock_line_id` is set. Lots are never merged and never deleted.
+Check: exactly one of `purchase_line_id` and `opening_stock_line_id` is set. Lots are never merged and never deleted. A trigger lets only `qty_on_hand` change.
 
 Index `(product_id, expiry_date, created_at)` for allocation. A missing expiry sorts after a present expiry, then oldest `created_at` first. A lot with `expiry_date` before the sale `doc_date` is not allocated and cannot be on a posted sale line.
 
@@ -231,6 +234,7 @@ Index `(product_id, expiry_date, created_at)` for allocation. A missing expiry s
 | tax_mode | text | `inclusive` or `exclusive`. Default `exclusive`. |
 | supply_type | text | `intra` or `inter`, set at post. |
 | note | text | Not null, default `''`. |
+| discount_amount | numeric(14,2) | Not null, default 0, zero or greater. Bill discount before tax; the API caps it at the sum of line nets and splits it into `bill_discount_share`. |
 | credit_to_apply | numeric(14,2) | Not null, default 0, zero or greater. |
 | supplier_name, supplier_gstin, supplier_address, supplier_state_code, supplier_state_name | text | Snapshot at post. GSTIN and state code nullable. |
 | company_legal_name, company_address, company_state_code, company_gstin | text | Snapshot at post. |
@@ -257,10 +261,12 @@ Deleted with a draft bill. Each posted line creates one lot. `qty` and `rate` ar
 | unit_id, unit_name, factor, qty, base_qty | | Same rules as opening stock. |
 | rate | numeric(14,2) | Not null, zero or greater. Per entered unit. |
 | discount_amount | numeric(14,2) | Not null, default 0. Cannot exceed `qty * rate`. |
+| bill_discount_share | numeric(14,2) | Not null, default 0. This line's part of the header `discount_amount`, in proportion to its net `round(qty * rate - discount_amount, 2)`, by rounded running totals in `sort_order`. Shares add up to the header discount exactly. |
+| mrp | numeric(14,2) | Null allowed, zero or greater. GST-inclusive MRP per entered unit. The API requires `line_total <= round(qty * mrp, 2)`. |
 | hsn | text | Not null. |
 | gst_percent | numeric(4,2) | Not null. |
 | product_name, sku | text | Not null. |
-| taxable_value, cgst_amount, sgst_amount, igst_amount, line_total | numeric(14,2) | Not null, default 0. |
+| taxable_value, cgst_amount, sgst_amount, igst_amount, line_total | numeric(14,2) | Not null, default 0. Computed from the net after `discount_amount` and `bill_discount_share`. |
 | sort_order | integer | Not null. |
 
 ## payments
@@ -300,7 +306,7 @@ One note, one purchase bill. Header columns match `purchase_bills` except there 
 | unit_id, unit_name, factor | | Copied from the purchase line. |
 | qty | numeric(14,3) | Not null, zero or greater. In that same unit. |
 | base_qty | numeric(14,3) | Not null. `round(qty * factor, 3)`. |
-| rate, discount_amount | numeric(14,2) | Copied from the purchase line. Discount is proportional to qty when qty is above 0. |
+| rate, discount_amount | numeric(14,2) | Rate copied from the purchase line. When qty is above 0, the discount is the purchase line's `discount_amount + bill_discount_share` in proportion to qty. |
 | hsn, gst_percent | | Copied from the purchase line. |
 | product_name, sku | text | Copied from the purchase line. |
 | taxable_value, cgst_amount, sgst_amount, igst_amount, line_total | numeric(14,2) | Not null. `taxable_value` zero or greater, and greater than 0 when `qty` is 0. |
@@ -345,7 +351,7 @@ Same money and snapshot columns as `purchase_lines`, plus:
 | lot_id | uuid | Null for a service. Required for a physical product at post. |
 | gst_percent | numeric(4,2) | Copied from the lot, or from the product for a service. The user may override it before post. |
 
-Selling `rate` is entered on the line. It is not the lot cost.
+`sale_lines` has `bill_discount_share` (from `sale_invoices.discount_amount`) but no `mrp` column: the cap comes from the lot, `line_total <= round(base_qty * stock_lots.mrp, 2)`, checked at draft save and at post. Selling `rate` is entered on the line. It is not the lot cost.
 
 ## receipts
 

@@ -45,9 +45,9 @@ describe("unknown fields", () => {
       /unknown field payments\[0\]\.chequeNo/,
     );
     expectError(
-      await user.post(`${shop.path}/opening-stocks`, { docDate: DAY, lines: [{ productId: product.id, unitId: shop.piece, qty: 1, unitCost: 1, mrp: 2 }] }),
+      await user.post(`${shop.path}/opening-stocks`, { docDate: DAY, lines: [{ productId: product.id, unitId: shop.piece, qty: 1, unitCost: 1, sellingPrice: 2 }] }),
       400,
-      /unknown field lines\[0\]\.mrp/,
+      /unknown field lines\[0\]\.sellingPrice/,
     );
   });
 });

@@ -1,10 +1,11 @@
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import { knownFields } from "../common/body";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
 import { takeNumbers } from "../common/series";
 import { addDateRange, likePattern } from "../common/query";
+import { taxLines } from "../common/bill-discount";
 
 type RequestLine = {
   productId: string;
@@ -38,6 +39,8 @@ export type SaleLine = {
   baseQty: number;
   rate: number;
   discountAmount: number;
+  billDiscountShare: number;
+  mrp: number | null;
   hsn: string;
   gstPercent: number;
   taxableValue: number;
@@ -72,6 +75,7 @@ export type SaleInvoice = {
   taxMode: "inclusive" | "exclusive";
   supplyType: "intra" | "inter" | null;
   note: string;
+  discountAmount: number;
   creditToApply: number;
   taxableTotal: number;
   cgstTotal: number;
@@ -83,7 +87,7 @@ export type SaleInvoice = {
   receipts: SaleReceipt[];
 };
 
-const saleFields = ["customerId", "staffId", "docDate", "saleType", "taxMode", "note", "creditToApply", "lines", "receipts"];
+const saleFields = ["customerId", "staffId", "docDate", "saleType", "taxMode", "note", "discountAmount", "creditToApply", "lines", "receipts"];
 
 @Injectable()
 export class SaleService {
@@ -176,6 +180,7 @@ export class SaleService {
     const docDate = isoDate(input.docDate, "docDate");
     const saleType = "saleType" in input ? saleTypeOf(input.saleType) : "retail";
     const note = "note" in input ? text(input.note, "note") : "";
+    const discountAmount = "discountAmount" in input ? money(input.discountAmount, "discountAmount", true) : 0;
     const creditToApply = "creditToApply" in input ? money(input.creditToApply, "creditToApply", true) : 0;
     const lines = "lines" in input ? lineInputs(input.lines) : [];
     const receipts = "receipts" in input ? receiptInputs(input.receipts) : [];
@@ -186,14 +191,15 @@ export class SaleService {
       if (staffId) await assertStaff(client, companyId, staffId);
       const taxMode = "taxMode" in input ? taxModeOf(input.taxMode) : await defaultTaxMode(client, companyId, saleType);
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO sale_invoices (company_id, customer_id, staff_id, doc_date, sale_type, tax_mode, note, credit_to_apply, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        `INSERT INTO sale_invoices (company_id, customer_id, staff_id, doc_date, sale_type, tax_mode, note, discount_amount, credit_to_apply, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id`,
-        [companyId, customerId, staffId, docDate, saleType, taxMode, note, creditToApply, userId],
+        [companyId, customerId, staffId, docDate, saleType, taxMode, note, discountAmount, creditToApply, userId],
       );
       await insertLines(client, companyId, inserted.rows[0].id, docDate, lines);
       await insertReceipts(client, companyId, inserted.rows[0].id, userId, docDate, receipts);
       await recalculate(client, inserted.rows[0].id);
+      await assertWithinMrp(client, inserted.rows[0].id);
       await client.query("COMMIT");
       return this.hydrate(companyId, inserted.rows[0].id);
     } catch (error) {
@@ -237,6 +243,9 @@ export class SaleService {
       if ("note" in input) {
         await client.query("UPDATE sale_invoices SET note = $2 WHERE id = $1", [id, text(input.note, "note")]);
       }
+      if ("discountAmount" in input) {
+        await client.query("UPDATE sale_invoices SET discount_amount = $2 WHERE id = $1", [id, money(input.discountAmount, "discountAmount", true)]);
+      }
       if ("creditToApply" in input) {
         await client.query("UPDATE sale_invoices SET credit_to_apply = $2 WHERE id = $1", [id, money(input.creditToApply, "creditToApply", true)]);
       }
@@ -253,6 +262,7 @@ export class SaleService {
       const touched = saleFields.some((key) => key in input);
       if (!touched) throw new BadRequestException("No fields to update");
       await recalculate(client, id);
+      await assertWithinMrp(client, id);
       await client.query("UPDATE sale_invoices SET updated_at = now() WHERE id = $1", [id]);
       await client.query("COMMIT");
       return this.hydrate(companyId, header.id);
@@ -336,6 +346,7 @@ export class SaleService {
         }
       }
       await moveStock(client, companyId, id, day(header.doc_date));
+      await assertWithinMrp(client, id);
       const receipts = await client.query<{ id: string; doc_date: Date | string }>(
         `SELECT id, doc_date FROM receipts WHERE sale_invoice_id = $1 AND status = 'draft' ORDER BY created_at, id`,
         [id],
@@ -399,7 +410,7 @@ export class SaleService {
     if (!header.rows[0]) throw new NotFoundException("Sale invoice not found");
     const row = header.rows[0];
     const lines = await this.database.pool.query(
-      `SELECT l.*, sl.batch_no, sl.expiry_date
+      `SELECT l.*, sl.batch_no, sl.expiry_date, round(sl.mrp * l.factor, 2) AS mrp
        FROM sale_lines l
        LEFT JOIN stock_lots sl ON sl.id = l.lot_id
        WHERE l.sale_invoice_id = $1
@@ -424,6 +435,7 @@ export class SaleService {
       taxMode: row.tax_mode,
       supplyType: row.supply_type,
       note: row.note,
+      discountAmount: Number(row.discount_amount),
       creditToApply: Number(row.credit_to_apply),
       taxableTotal: Number(row.taxable_total),
       cgstTotal: Number(row.cgst_total),
@@ -605,6 +617,8 @@ async function shortLots(client: PoolClient, invoiceId: string): Promise<string[
 
 const RESAVE =
   "stock on a lot picked for this draft has changed and the other lots would change the GST or the total; save the draft again to re-pick lots and check the total";
+const MRP_RESAVE =
+  "stock on a lot picked for this draft has changed and the remaining lots have a lower MRP than this line's selling price; review the rate and save the draft again";
 
 // Another post used up a lot this draft picked. Lines of products that do not track batches move the
 // missing quantity to other lots, but only when the invoice stays the same: each moved part keeps its
@@ -617,11 +631,13 @@ async function repick(client: PoolClient, companyId: string, invoiceId: string, 
     base_qty: string;
     factor: string;
     discount_amount: string;
+    line_total: string;
     hsn: string;
     gst_percent: string;
     track_batch: boolean;
   }>(
-    `SELECT l.id, l.product_id, l.lot_id, l.base_qty::text, l.factor::text, l.discount_amount::text, l.hsn, l.gst_percent::text, p.track_batch
+    `SELECT l.id, l.product_id, l.lot_id, l.base_qty::text, l.factor::text, l.discount_amount::text, l.line_total::text,
+       l.hsn, l.gst_percent::text, p.track_batch
      FROM sale_lines l JOIN products p ON p.id = l.product_id
      WHERE l.sale_invoice_id = $1 AND l.lot_id = ANY($2::uuid[])
      ORDER BY l.sort_order DESC, l.id DESC`,
@@ -630,8 +646,17 @@ async function repick(client: PoolClient, companyId: string, invoiceId: string, 
   if (rows.rows.some((row) => row.track_batch)) throw new BadRequestException("not enough stock");
 
   const productIds = [...new Set(rows.rows.map((row) => row.product_id))];
-  const candidates = await client.query<{ id: string; product_id: string; qty_on_hand: string; hsn: string; gst_percent: string; expiry_date: Date | null; created_at: Date }>(
-    `SELECT id, product_id, qty_on_hand::text, hsn, gst_percent::text, expiry_date, created_at
+  const candidates = await client.query<{
+    id: string;
+    product_id: string;
+    qty_on_hand: string;
+    hsn: string;
+    gst_percent: string;
+    mrp: string | null;
+    expiry_date: Date | null;
+    created_at: Date;
+  }>(
+    `SELECT id, product_id, qty_on_hand::text, hsn, gst_percent::text, mrp::text, expiry_date, created_at
      FROM stock_lots
      WHERE company_id = $1 AND product_id = ANY($2::uuid[]) AND qty_on_hand > 0
        AND (expiry_date IS NULL OR expiry_date >= $3)
@@ -675,16 +700,22 @@ async function repick(client: PoolClient, companyId: string, invoiceId: string, 
     const move = Math.min(base, Math.ceil(left / step) * step);
     const parts: { lotId: string; base: number }[] = [];
     let missing = move;
+    let belowMrp = false;
     for (const lot of order) {
       if (missing <= 0) break;
       if (lot.product_id !== row.product_id || lot.id === row.lot_id) continue;
       if (lot.hsn !== row.hsn || Number(lot.gst_percent) !== Number(row.gst_percent)) continue;
       const take = Math.floor(Math.min(free.get(lot.id) ?? 0, missing) / step) * step;
       if (take <= 0) continue;
+      if (lot.mrp !== null && Math.round((paise(Number(row.line_total)) * take) / base) > Math.round((take * Number(lot.mrp)) / 10)) {
+        belowMrp = true;
+        continue;
+      }
       parts.push({ lotId: lot.id, base: take });
       free.set(lot.id, (free.get(lot.id) ?? 0) - take);
       missing -= take;
     }
+    if (missing > 0 && belowMrp) throw new ConflictException(MRP_RESAVE);
     if (missing > 0) throw new BadRequestException(RESAVE);
     excess.set(row.lot_id, left - move);
 
@@ -727,50 +758,42 @@ async function totals(client: PoolClient, invoiceId: string): Promise<Record<str
 }
 
 async function recalculate(client: PoolClient, invoiceId: string): Promise<void> {
-  await client.query(
-    `WITH ctx AS (
-       SELECT i.tax_mode,
-         CASE WHEN c.state_code IS NULL OR trim(c.state_code) = trim(co.state_code) THEN true ELSE false END AS intra
-       FROM sale_invoices i
-       JOIN customers c ON c.id = i.customer_id
-       JOIN company co ON co.id = i.company_id
-       WHERE i.id = $1
-     ),
-     gross AS (
-       SELECT l.id, l.gst_percent, round(l.qty * l.rate - l.discount_amount, 2) AS gross, ctx.tax_mode, ctx.intra
-       FROM sale_lines l CROSS JOIN ctx
-       WHERE l.sale_invoice_id = $1
-     ),
-     taxed AS (
-       SELECT id, intra,
-         CASE WHEN tax_mode = 'exclusive' THEN gross ELSE round(gross / (1 + gst_percent / 100), 2) END AS taxable,
-         CASE WHEN tax_mode = 'exclusive' THEN round(gross * gst_percent / 100, 2)
-              ELSE gross - round(gross / (1 + gst_percent / 100), 2) END AS tax
-       FROM gross
-     )
-     UPDATE sale_lines l
-     SET taxable_value = t.taxable,
-       cgst_amount = CASE WHEN t.intra THEN round(t.tax / 2, 2) ELSE 0 END,
-       sgst_amount = CASE WHEN t.intra THEN t.tax - round(t.tax / 2, 2) ELSE 0 END,
-       igst_amount = CASE WHEN t.intra THEN 0 ELSE t.tax END,
-       line_total = t.taxable + t.tax
-     FROM taxed t
-     WHERE l.id = t.id`,
+  await taxLines(
+    client,
+    {
+      header: "sale_invoices",
+      lines: "sale_lines",
+      foreignKey: "sale_invoice_id",
+      context: `
+        SELECT i.tax_mode, i.discount_amount AS bill_discount,
+          CASE WHEN c.state_code IS NULL OR trim(c.state_code) = trim(co.state_code) THEN true ELSE false END AS intra
+        FROM sale_invoices i
+        JOIN customers c ON c.id = i.customer_id
+        JOIN company co ON co.id = i.company_id
+        WHERE i.id = $1`,
+    },
+    invoiceId,
+  );
+}
+
+// MRP is GST-inclusive and stored per base unit on the lot, so the cap is on the line total
+// after both discounts and tax, for the base quantity taken from that lot.
+async function assertWithinMrp(client: PoolClient, invoiceId: string): Promise<void> {
+  const result = await client.query<{ sort_order: number; product_name: string; line_total: string; cap: string; mrp: string }>(
+    `SELECT l.sort_order, l.product_name, l.line_total::text, round(l.base_qty * sl.mrp, 2)::text AS cap,
+       round(sl.mrp * l.factor, 2)::text AS mrp
+     FROM sale_lines l JOIN stock_lots sl ON sl.id = l.lot_id
+     WHERE l.sale_invoice_id = $1 AND sl.mrp IS NOT NULL AND l.line_total > round(l.base_qty * sl.mrp, 2)
+     ORDER BY l.sort_order, l.id
+     LIMIT 1`,
     [invoiceId],
   );
-  await client.query(
-    `UPDATE sale_invoices i
-     SET taxable_total = t.taxable, cgst_total = t.cgst, sgst_total = t.sgst, igst_total = t.igst,
-       round_off = round(t.line_total, 0) - t.line_total, grand_total = round(t.line_total, 0)
-     FROM (
-       SELECT COALESCE(SUM(taxable_value), 0) AS taxable, COALESCE(SUM(cgst_amount), 0) AS cgst,
-         COALESCE(SUM(sgst_amount), 0) AS sgst, COALESCE(SUM(igst_amount), 0) AS igst,
-         COALESCE(SUM(line_total), 0) AS line_total
-       FROM sale_lines WHERE sale_invoice_id = $1
-     ) t
-     WHERE i.id = $1`,
-    [invoiceId],
-  );
+  const line = result.rows[0];
+  if (line) {
+    throw new BadRequestException(
+      `Line ${line.sort_order + 1} (${line.product_name}): selling total including GST (${line.line_total}) exceeds MRP cap (${line.cap}, MRP ${line.mrp}/unit)`,
+    );
+  }
 }
 
 async function unappliedCredit(client: PoolClient, companyId: string, customerId: string): Promise<number> {
@@ -925,6 +948,8 @@ function toLine(row: Record<string, unknown>): SaleLine {
     baseQty: Number(row.base_qty),
     rate: Number(row.rate),
     discountAmount: Number(row.discount_amount),
+    billDiscountShare: Number(row.bill_discount_share),
+    mrp: row.mrp === null || row.mrp === undefined ? null : Number(row.mrp),
     hsn: String(row.hsn),
     gstPercent: Number(row.gst_percent),
     taxableValue: Number(row.taxable_value),
@@ -1079,7 +1104,7 @@ function pageOffset(value: unknown): number {
 }
 
 function mapError(error: unknown): Error {
-  if (error instanceof BadRequestException || error instanceof NotFoundException) return error;
+  if (error instanceof BadRequestException || error instanceof NotFoundException || error instanceof ConflictException) return error;
   if (!error || typeof error !== "object" || !("code" in error)) {
     return error instanceof Error ? error : new Error("Sale invoice save failed");
   }

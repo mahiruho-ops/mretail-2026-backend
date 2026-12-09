@@ -23,6 +23,7 @@ export type LotStock = {
   expiryDate: string | null;
   qtyOnHand: number;
   unitCost: number;
+  mrp: number | null;
   hsn: string;
   gstPercent: number;
   expiryStatus: "expired" | "expiring_soon" | "valid";
@@ -139,7 +140,7 @@ export class StockService {
     values.push(limit, offset);
     const result = await this.database.pool.query(
       `SELECT l.id, l.product_id, p.name AS product_name, p.sku, u.name AS unit_name, l.batch_no, l.expiry_date,
-         l.qty_on_hand, l.unit_cost, l.hsn, l.gst_percent, ${status} AS expiry_status,
+         l.qty_on_hand, l.unit_cost, l.mrp, l.hsn, l.gst_percent, ${status} AS expiry_status,
          CASE WHEN l.purchase_line_id IS NOT NULL THEN 'purchase_bill' ELSE 'opening_stock' END AS source_type,
          COALESCE(pb.id, os.id) AS source_id,
          COALESCE(pb.doc_no, os.doc_no) AS source_doc_no,
@@ -167,6 +168,7 @@ export class StockService {
         expiryDate: row.expiry_date ? day(row.expiry_date) : null,
         qtyOnHand: Number(row.qty_on_hand),
         unitCost: Number(row.unit_cost),
+        mrp: row.mrp === null ? null : Number(row.mrp),
         hsn: row.hsn as string,
         gstPercent: Number(row.gst_percent),
         expiryStatus: row.expiry_status as "expired" | "expiring_soon" | "valid",
