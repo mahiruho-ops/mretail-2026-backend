@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from "@nestjs/comm
 import { isUuid, MembershipService } from "../company/membership.service";
 import { dateParam, shopToday } from "../common/dates";
 import { Database } from "../db/database";
+import { detailsOf } from "../common/payment-details";
 
 const customerBalanceSql = `
   COALESCE((SELECT SUM(i.grand_total) FROM sale_invoices i WHERE i.customer_id = c.id AND i.company_id = c.company_id AND i.status = 'posted'), 0)
@@ -41,7 +42,7 @@ const supplierBalanceSql = `
   - COALESCE((SELECT SUM(d.grand_total) FROM debit_notes d WHERE d.supplier_id = s.id AND d.company_id = s.company_id AND d.status = 'posted'), 0)
 `;
 
-const supplierCreditSql = `
+export const supplierCreditSql = `
   COALESCE((
     SELECT SUM(GREATEST(0,
       COALESCE((SELECT SUM(amount) FROM payments p WHERE p.purchase_bill_id = b.id AND p.status = 'posted'), 0)
@@ -138,7 +139,8 @@ export class BalanceService {
       [companyId, customerId],
     );
     const receipts = await this.database.pool.query(
-      `SELECT r.id, r.doc_no, r.doc_date, r.mode, r.amount, r.sale_invoice_id, i.doc_no AS invoice_doc_no
+      `SELECT r.id, r.doc_no, r.doc_date, r.mode, r.amount, r.sale_invoice_id, i.doc_no AS invoice_doc_no,
+         r.reference_no, r.upi_id, r.card_last4, r.card_network
        FROM receipts r
        JOIN sale_invoices i ON i.id = r.sale_invoice_id
        WHERE i.company_id = $1 AND i.customer_id = $2 AND r.status = 'posted'
@@ -182,6 +184,7 @@ export class BalanceService {
         amount: Number(receipt.amount),
         saleInvoiceId: String(receipt.sale_invoice_id),
         saleInvoiceDocNo: receipt.invoice_doc_no as string,
+        ...detailsOf(receipt),
       })),
       creditNotes: creditNotes.rows.map((note) => ({
         id: String(note.id),
@@ -245,7 +248,8 @@ export class BalanceService {
       [companyId, supplierId],
     );
     const payments = await this.database.pool.query(
-      `SELECT p.id, p.doc_no, p.doc_date, p.mode, p.amount, p.purchase_bill_id, b.doc_no AS bill_doc_no
+      `SELECT p.id, p.doc_no, p.doc_date, p.mode, p.amount, p.purchase_bill_id, b.doc_no AS bill_doc_no,
+         p.reference_no, p.upi_id, p.card_last4, p.card_network
        FROM payments p
        JOIN purchase_bills b ON b.id = p.purchase_bill_id
        WHERE b.company_id = $1 AND b.supplier_id = $2 AND p.status = 'posted'
@@ -285,6 +289,7 @@ export class BalanceService {
         amount: Number(payment.amount),
         purchaseBillId: String(payment.purchase_bill_id),
         purchaseBillDocNo: payment.bill_doc_no as string,
+        ...detailsOf(payment),
       })),
       debitNotes: debitNotes.rows.map((note) => ({
         id: String(note.id),

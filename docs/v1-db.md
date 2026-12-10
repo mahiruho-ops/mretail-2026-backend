@@ -282,13 +282,19 @@ A payment belongs to one purchase bill. Draft payments of a draft bill post in t
 | doc_no | text | Unique per company when set. |
 | doc_date | date | Not null. |
 | fy | text | Set at post. |
-| mode | text | `cash`, `upi`, or `bank`. |
+| mode | text | `cash`, `upi`, `card`, or `bank`. |
 | amount | numeric(14,2) | Not null, greater than 0. |
 | note | text | Not null, default `''`. |
+| reference_no | text | Optional UTR, RRN, auth code, or bank reference, 1 to 100 characters. Null for `cash`. |
+| upi_id | text | Optional UPI ID like `name@bank`, 3 to 100 characters. `upi` only. |
+| card_last4 | char(4) | Optional last 4 card digits. `card` only. |
+| card_network | text | Optional `visa`, `mastercard`, `rupay`, `amex`, or `other`. `card` only. |
 | created_by | uuid | Not null. |
 | posted_by | uuid | Set at post. |
 | posted_at | timestamptz | Set at post. |
 | created_at | timestamptz | Not null. |
+
+A check constraint keeps the detail columns in line with `mode` (`009`). Full card numbers, CVV, and expiry are never stored.
 
 Posted amount cannot exceed the bill due at that moment. Due is grand total minus posted payments, minus posted debit notes on that bill, minus posted purchase credit applications, and it is never below zero.
 

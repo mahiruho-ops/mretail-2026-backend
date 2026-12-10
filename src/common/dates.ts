@@ -12,10 +12,10 @@ export function addDays(iso: string, days: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-export function withinDays(value: unknown): number {
+export function withinDays(value: unknown, field = "expiringWithinDays"): number {
   if (value === undefined || value === "") return 30;
   const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 365) throw new BadRequestException("expiringWithinDays must be an integer from 1 to 365");
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 365) throw new BadRequestException(`${field} must be an integer from 1 to 365`);
   return parsed;
 }
 

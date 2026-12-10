@@ -7,6 +7,15 @@ import { Database } from "../db/database";
 import { takeNumbers } from "../common/series";
 import { addDateRange, likePattern } from "../common/query";
 import { taxLines } from "../common/bill-discount";
+import {
+  detailsOf,
+  detailValues,
+  modeOf,
+  parsePaymentDetails,
+  PAYMENT_DETAIL_FIELDS,
+  type PaymentDetails,
+  type PaymentMode,
+} from "../common/payment-details";
 
 const billFields = ["supplierId", "docDate", "taxMode", "note", "discountAmount", "creditToApply", "lines", "payments"];
 
@@ -25,10 +34,10 @@ type LineInput = {
 
 type PaymentInput = {
   docDate: string | null;
-  mode: "cash" | "upi" | "bank";
+  mode: PaymentMode;
   amount: number;
   note: string;
-};
+} & PaymentDetails;
 
 export type PurchaseLine = {
   id: string;
@@ -61,10 +70,10 @@ export type BillPayment = {
   status: "draft" | "posted";
   docNo: string | null;
   docDate: string;
-  mode: "cash" | "upi" | "bank";
+  mode: PaymentMode;
   amount: number;
   note: string;
-};
+} & PaymentDetails;
 
 export type PurchaseLot = {
   id: string;
@@ -552,9 +561,9 @@ async function insertLines(client: PoolClient, companyId: string, billId: string
 async function insertPayments(client: PoolClient, companyId: string, billId: string, userId: string, billDate: string, payments: PaymentInput[]): Promise<void> {
   for (const payment of payments) {
     await client.query(
-      `INSERT INTO payments (company_id, purchase_bill_id, doc_date, mode, amount, note, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [companyId, billId, payment.docDate ?? billDate, payment.mode, payment.amount, payment.note, userId],
+      `INSERT INTO payments (company_id, purchase_bill_id, doc_date, mode, amount, note, created_by, reference_no, upi_id, card_last4, card_network)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [companyId, billId, payment.docDate ?? billDate, payment.mode, payment.amount, payment.note, userId, ...detailValues(payment)],
     );
   }
 }
@@ -607,6 +616,7 @@ function toPayment(row: Record<string, unknown>): BillPayment {
     mode: row.mode as BillPayment["mode"],
     amount: Number(row.amount),
     note: String(row.note),
+    ...detailsOf(row),
   };
 }
 
@@ -655,15 +665,14 @@ function lineInputs(value: unknown): LineInput[] {
 function paymentInputs(value: unknown): PaymentInput[] {
   if (!Array.isArray(value)) throw new BadRequestException("payments must be a list");
   return value.map((entry, index) => {
-    const payment = knownFields(objectBody(entry), ["mode", "amount", "docDate", "note"], `payments[${index}]`);
-    if (payment.mode !== "cash" && payment.mode !== "upi" && payment.mode !== "bank") {
-      throw new BadRequestException("mode must be cash, upi, or bank");
-    }
+    const payment = knownFields(objectBody(entry), ["mode", "amount", "docDate", "note", ...PAYMENT_DETAIL_FIELDS], `payments[${index}]`);
+    const mode = modeOf(payment.mode);
     return {
       docDate: "docDate" in payment && payment.docDate !== null && payment.docDate !== "" ? isoDate(payment.docDate, "docDate") : null,
-      mode: payment.mode,
+      mode,
       amount: money(payment.amount, "amount", false),
       note: "note" in payment ? text(payment.note, "note") : "",
+      ...parsePaymentDetails(payment, mode),
     };
   });
 }

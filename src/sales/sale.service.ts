@@ -6,6 +6,17 @@ import { Database } from "../db/database";
 import { takeNumbers } from "../common/series";
 import { addDateRange, likePattern } from "../common/query";
 import { taxLines } from "../common/bill-discount";
+import {
+  detailsOf,
+  detailValues,
+  modeOf,
+  parsePaymentDetails,
+  PAYMENT_DETAIL_FIELDS,
+  type PaymentDetails,
+  type PaymentMode,
+} from "../common/payment-details";
+
+type ReceiptInput = { docDate: string | null; mode: PaymentMode; amount: number; note: string } & PaymentDetails;
 
 type RequestLine = {
   productId: string;
@@ -56,10 +67,10 @@ export type SaleReceipt = {
   status: "draft" | "posted";
   docNo: string | null;
   docDate: string;
-  mode: "cash" | "upi" | "bank";
+  mode: PaymentMode;
   amount: number;
   note: string;
-};
+} & PaymentDetails;
 
 export type SaleInvoice = {
   id: string;
@@ -841,12 +852,12 @@ async function cashSameDayCredit(client: PoolClient, companyId: string, customer
   return Number(result.rows[0].available);
 }
 
-async function insertReceipts(client: PoolClient, companyId: string, invoiceId: string, userId: string, invoiceDate: string, receipts: { docDate: string | null; mode: string; amount: number; note: string }[]): Promise<void> {
+async function insertReceipts(client: PoolClient, companyId: string, invoiceId: string, userId: string, invoiceDate: string, receipts: ReceiptInput[]): Promise<void> {
   for (const receipt of receipts) {
     await client.query(
-      `INSERT INTO receipts (company_id, sale_invoice_id, doc_date, mode, amount, note, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [companyId, invoiceId, receipt.docDate ?? invoiceDate, receipt.mode, receipt.amount, receipt.note, userId],
+      `INSERT INTO receipts (company_id, sale_invoice_id, doc_date, mode, amount, note, created_by, reference_no, upi_id, card_last4, card_network)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [companyId, invoiceId, receipt.docDate ?? invoiceDate, receipt.mode, receipt.amount, receipt.note, userId, ...detailValues(receipt)],
     );
   }
 }
@@ -970,6 +981,7 @@ function toReceipt(row: Record<string, unknown>): SaleReceipt {
     mode: row.mode as SaleReceipt["mode"],
     amount: Number(row.amount),
     note: String(row.note),
+    ...detailsOf(row),
   };
 }
 
@@ -993,18 +1005,17 @@ function lineInputs(value: unknown): RequestLine[] {
   });
 }
 
-function receiptInputs(value: unknown): { docDate: string | null; mode: "cash" | "upi" | "bank"; amount: number; note: string }[] {
+function receiptInputs(value: unknown): ReceiptInput[] {
   if (!Array.isArray(value)) throw new BadRequestException("receipts must be a list");
   return value.map((entry, index) => {
-    const receipt = knownFields(objectBody(entry), ["mode", "amount", "docDate", "note"], `receipts[${index}]`);
-    if (receipt.mode !== "cash" && receipt.mode !== "upi" && receipt.mode !== "bank") {
-      throw new BadRequestException("mode must be cash, upi, or bank");
-    }
+    const receipt = knownFields(objectBody(entry), ["mode", "amount", "docDate", "note", ...PAYMENT_DETAIL_FIELDS], `receipts[${index}]`);
+    const mode = modeOf(receipt.mode);
     return {
       docDate: "docDate" in receipt && receipt.docDate !== null && receipt.docDate !== "" ? isoDate(receipt.docDate, "docDate") : null,
-      mode: receipt.mode,
+      mode,
       amount: money(receipt.amount, "amount", false),
       note: "note" in receipt ? text(receipt.note, "note") : "",
+      ...parsePaymentDetails(receipt, mode),
     };
   });
 }

@@ -4,6 +4,17 @@ import { knownFields } from "../common/body";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
 import { takeNumbers } from "../common/series";
+import {
+  detailsOf,
+  detailValues,
+  modeOf,
+  parsePaymentDetails,
+  PAYMENT_DETAIL_FIELDS,
+  type PaymentDetails,
+  type PaymentMode,
+} from "../common/payment-details";
+
+const receiptFields = ["docDate", "mode", "amount", "note", ...PAYMENT_DETAIL_FIELDS];
 
 const dueSql = `GREATEST(
   0,
@@ -22,11 +33,11 @@ export type Receipt = {
   docNo: string | null;
   docDate: string;
   fy: string | null;
-  mode: "cash" | "upi" | "bank";
+  mode: PaymentMode;
   amount: number;
   note: string;
   due: number;
-};
+} & PaymentDetails;
 
 @Injectable()
 export class ReceiptService {
@@ -59,6 +70,7 @@ export class ReceiptService {
     values.push(limit, offset);
     const result = await this.database.pool.query(
       `SELECT r.id, r.sale_invoice_id, r.status, r.doc_no, r.doc_date, r.fy, r.mode, r.amount, r.note,
+         r.reference_no, r.upi_id, r.card_last4, r.card_network,
          i.doc_no AS invoice_doc_no, c.name AS customer_name, ${dueSql}::text AS due
        FROM receipts r
        JOIN sale_invoices i ON i.id = r.sale_invoice_id
@@ -83,10 +95,11 @@ export class ReceiptService {
 
   async create(userId: string, companyId: string, body: unknown): Promise<Receipt> {
     await this.membership.requireOwner(userId, companyId);
-    const input = knownFields(objectBody(body), ["saleInvoiceId", "docDate", "mode", "amount", "note"]);
+    const input = knownFields(objectBody(body), ["saleInvoiceId", ...receiptFields]);
     const saleInvoiceId = uuidField(input.saleInvoiceId, "saleInvoiceId");
     const docDate = isoDate(input.docDate, "docDate");
     const mode = modeOf(input.mode);
+    const details = parsePaymentDetails(input, mode);
     const amount = money(input.amount, "amount");
     const note = "note" in input ? text(input.note, "note") : "";
     const client = await this.database.pool.connect();
@@ -94,10 +107,10 @@ export class ReceiptService {
       await client.query("BEGIN");
       await lockPostedInvoice(client, companyId, saleInvoiceId);
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO receipts (company_id, sale_invoice_id, doc_date, mode, amount, note, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO receipts (company_id, sale_invoice_id, doc_date, mode, amount, note, created_by, reference_no, upi_id, card_last4, card_network)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          RETURNING id`,
-        [companyId, saleInvoiceId, docDate, mode, amount, note, userId],
+        [companyId, saleInvoiceId, docDate, mode, amount, note, userId, ...detailValues(details)],
       );
       await assertWithinDue(client, inserted.rows[0].id);
       await client.query("COMMIT");
@@ -112,16 +125,27 @@ export class ReceiptService {
 
   async update(userId: string, companyId: string, id: string, body: unknown): Promise<Receipt> {
     await this.membership.requireOwner(userId, companyId);
-    const input = knownFields(objectBody(body), ["docDate", "mode", "amount", "note"]);
+    const input = knownFields(objectBody(body), receiptFields);
     const client = await this.database.pool.connect();
     try {
       await client.query("BEGIN");
-      await lockDraft(client, companyId, id);
-      if ("docDate" in input) await client.query("UPDATE receipts SET doc_date = $2 WHERE id = $1", [id, isoDate(input.docDate, "docDate")]);
-      if ("mode" in input) await client.query("UPDATE receipts SET mode = $2 WHERE id = $1", [id, modeOf(input.mode)]);
-      if ("amount" in input) await client.query("UPDATE receipts SET amount = $2 WHERE id = $1", [id, money(input.amount, "amount")]);
-      if ("note" in input) await client.query("UPDATE receipts SET note = $2 WHERE id = $1", [id, text(input.note, "note")]);
-      if (!["docDate", "mode", "amount", "note"].some((key) => key in input)) throw new BadRequestException("No fields to update");
+      const current = await lockDraft(client, companyId, id);
+      if (!receiptFields.some((key) => key in input)) throw new BadRequestException("No fields to update");
+      const mode = "mode" in input ? modeOf(input.mode) : current.mode;
+      const details = parsePaymentDetails(input, mode, detailsOf(current));
+      await client.query(
+        `UPDATE receipts
+         SET doc_date = $2, mode = $3, amount = $4, note = $5, reference_no = $6, upi_id = $7, card_last4 = $8, card_network = $9
+         WHERE id = $1`,
+        [
+          id,
+          "docDate" in input ? isoDate(input.docDate, "docDate") : current.doc_date,
+          mode,
+          "amount" in input ? money(input.amount, "amount") : current.amount,
+          "note" in input ? text(input.note, "note") : current.note,
+          ...detailValues(details),
+        ],
+      );
       await assertWithinDue(client, id);
       await client.query("COMMIT");
       return this.hydrate(companyId, id);
@@ -178,6 +202,7 @@ export class ReceiptService {
     if (!isUuid(id)) throw new BadRequestException("Invalid receipt id");
     const result = await this.database.pool.query(
       `SELECT r.id, r.sale_invoice_id, r.status, r.doc_no, r.doc_date, r.fy, r.mode, r.amount, r.note,
+         r.reference_no, r.upi_id, r.card_last4, r.card_network,
          i.doc_no AS invoice_doc_no, c.name AS customer_name, ${dueSql}::text AS due
        FROM receipts r
        JOIN sale_invoices i ON i.id = r.sale_invoice_id
@@ -210,10 +235,24 @@ async function assertWithinDue(client: PoolClient, id: string): Promise<void> {
   if (due.rows[0].over) throw new BadRequestException("receipt exceeds the invoice due");
 }
 
-async function lockDraft(client: PoolClient, companyId: string, id: string): Promise<{ sale_invoice_id: string; doc_date: Date | string }> {
+type DraftRow = {
+  sale_invoice_id: string;
+  doc_date: string;
+  status: string;
+  mode: PaymentMode;
+  amount: string;
+  note: string;
+  reference_no: string | null;
+  upi_id: string | null;
+  card_last4: string | null;
+  card_network: string | null;
+};
+
+async function lockDraft(client: PoolClient, companyId: string, id: string): Promise<DraftRow> {
   if (!isUuid(id)) throw new BadRequestException("Invalid receipt id");
-  const result = await client.query<{ sale_invoice_id: string; doc_date: Date | string; status: string }>(
-    "SELECT sale_invoice_id, doc_date, status FROM receipts WHERE id = $1 AND company_id = $2 FOR UPDATE",
+  const result = await client.query<DraftRow>(
+    `SELECT sale_invoice_id, doc_date::text, status, mode, amount::text, note, reference_no, upi_id, card_last4, card_network
+     FROM receipts WHERE id = $1 AND company_id = $2 FOR UPDATE`,
     [id, companyId],
   );
   if (!result.rows[0]) throw new NotFoundException("Receipt not found");
@@ -235,6 +274,7 @@ function toReceipt(row: Record<string, unknown>): Receipt {
     amount: Number(row.amount),
     note: String(row.note),
     due: Number(row.due),
+    ...detailsOf(row),
   };
 }
 
@@ -255,11 +295,6 @@ function text(value: unknown, field: string): string {
 
 function uuidField(value: unknown, field: string): string {
   if (typeof value !== "string" || !isUuid(value)) throw new BadRequestException(`${field} must be an id`);
-  return value;
-}
-
-function modeOf(value: unknown): Receipt["mode"] {
-  if (value !== "cash" && value !== "upi" && value !== "bank") throw new BadRequestException("mode must be cash, upi, or bank");
   return value;
 }
 
