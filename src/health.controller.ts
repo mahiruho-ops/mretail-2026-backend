@@ -1,5 +1,6 @@
 import { Controller, Get, ServiceUnavailableException } from "@nestjs/common";
 import { Public } from "./auth/public.decorator";
+import { APP_VERSION } from "./common/app-version";
 import { Database } from "./db/database";
 import { RedisClient } from "./redis/redis.client";
 
@@ -18,6 +19,6 @@ export class HealthController {
     if (pong !== "PONG") {
       throw new ServiceUnavailableException();
     }
-    return { status: "ok", database: "ok", redis: "ok" };
+    return { status: "ok", database: "ok", redis: "ok", version: APP_VERSION };
   }
 }

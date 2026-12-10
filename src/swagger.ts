@@ -1,5 +1,6 @@
 import type { INestApplication } from "@nestjs/common";
 import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from "@nestjs/swagger";
+import { APP_VERSION } from "./common/app-version";
 
 // Controllers take raw `unknown` bodies and validate in services, so request examples and query
 // parameters are added here by route instead of with DTO decorators.
@@ -903,6 +904,7 @@ export function setupSwagger(app: INestApplication, basePath: string, accessCook
   const prefix = `/${basePath}/api`;
   const config = new DocumentBuilder()
     .setTitle("mRetail API")
+    .setVersion(APP_VERSION)
     .setDescription(
       [
         "Log in through the Auth UI, copy the value of the `" + accessCookie + "` cookie from the browser,",
