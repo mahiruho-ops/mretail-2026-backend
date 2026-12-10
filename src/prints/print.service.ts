@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
+import { detailsOf, type PaymentDetails, type PaymentMode } from "../common/payment-details";
 
 export type PrintLine = {
   productName: string;
@@ -64,7 +65,7 @@ export type PrintVoucher = {
   id: string;
   docNo: string;
   docDate: string;
-  mode: "cash" | "upi" | "bank";
+  mode: PaymentMode;
   amount: number;
   note: string;
   sourceDocNo: string;
@@ -72,7 +73,7 @@ export type PrintVoucher = {
   sourceGrandTotal: number;
   company: PrintDocument["company"];
   party: PrintDocument["party"];
-};
+} & PaymentDetails;
 
 type VoucherRow = {
   id: string;
@@ -82,6 +83,10 @@ type VoucherRow = {
   mode: PrintVoucher["mode"];
   amount: string;
   note: string;
+  reference_no: string | null;
+  upi_id: string | null;
+  card_last4: string | null;
+  card_network: string | null;
   source_doc_no: string | null;
   source_doc_date: Date | string;
   source_grand_total: string;
@@ -273,6 +278,7 @@ export class PrintService {
       id,
       "receipt",
       `SELECT r.id, r.status, r.doc_no, r.doc_date, r.mode, r.amount, r.note,
+         r.reference_no, r.upi_id, r.card_last4, r.card_network,
          i.doc_no AS source_doc_no, i.doc_date AS source_doc_date, i.grand_total AS source_grand_total,
          i.customer_name AS party_name, i.customer_gstin AS party_gstin, i.customer_address AS party_address,
          i.customer_state_code AS party_state_code, i.customer_state_name AS party_state_name,
@@ -293,6 +299,7 @@ export class PrintService {
       id,
       "payment",
       `SELECT p.id, p.status, p.doc_no, p.doc_date, p.mode, p.amount, p.note,
+         p.reference_no, p.upi_id, p.card_last4, p.card_network,
          b.doc_no AS source_doc_no, b.doc_date AS source_doc_date, b.grand_total AS source_grand_total,
          b.supplier_name AS party_name, b.supplier_gstin AS party_gstin, b.supplier_address AS party_address,
          b.supplier_state_code AS party_state_code, b.supplier_state_name AS party_state_name,
@@ -411,6 +418,7 @@ function voucher(kind: PrintVoucher["kind"], row: VoucherRow): PrintVoucher {
     mode: row.mode,
     amount: Number(row.amount),
     note: row.note,
+    ...detailsOf(row),
     sourceDocNo: row.source_doc_no ?? "",
     sourceDocDate: day(row.source_doc_date),
     sourceGrandTotal: Number(row.source_grand_total),

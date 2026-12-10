@@ -806,6 +806,51 @@ Notes for the reader:
 - Swagger gap: sale-invoices GET documents only a description for its 200 response, so response fields (including lines[].mrp) are not visible in Swagger. Request bodies are documented correctly.
   - Fix (coding agent, Dec 9): Swagger now shows response schemas for products (get, list, create, update), `GET /stock/lots`, the five stock documents (get, create, update, post) and the four item prints, including `mrp`, `billDiscountShare`, `discountAmount`, `servicePrice` and `nextLotMrp` with their units. Re-test M25: open `/mretail/api/docs`, expand `GET /sale-invoices/{id}`, and check that the 200 schema lists `lines[].mrp` and `billDiscountShare`.
 
+## v1.1.1 Card mode and payment details (Dec 9) — tested, 15 of 15 pass
+
+The coding agent built `docs/v1.1.1-card-upi-payment-details-api-plan.md`. **Migration `009_card_upi_payment_details.sql` must be run on the dev DB first** (`npm run db:migrate`), then restart the dev API. The e2e suite covers it (`test/e2e/payment-details.test.ts`; the whole suite passes 85 of 85). Use a TEST shop.
+
+Rules: `mode` is `cash`, `upi`, `card`, or `bank`. Optional `referenceNo` (any mode but cash, up to 100 characters), `upiId` (upi only, `name@bank`), `cardLast4` (card only, 4 digits) and `cardNetwork` (card only: visa, mastercard, rupay, amex, other; any case, saved in lower case). `""` or `null` means none. Receipts and payments made before the migration show all four as `null`.
+
+**Decisions made by the coding agent** (tell the user if any looks wrong):
+
+- On a draft PATCH, details not sent stay when they still fit the mode, and are cleared when they do not. Example: a card draft with `referenceNo` switched to `upi` keeps `referenceNo` and drops `cardLast4` and `cardNetwork`. A field sent in the same request that does not fit the mode gives 400.
+- Sending `""` for one detail on PATCH clears just that one.
+- Any other field, like `cardNumber` or `cvv`, is refused as an unknown field (400).
+- Inline receipts on a sale (or payments on a purchase bill) saved together have no fixed order in the response; sort by mode or id if order matters.
+
+### What to test
+
+| # | Area | Check | Expected | Result |
+|---|---|---|---|---|
+| P1 | Receipt | Card receipt on a posted credit sale with `cardLast4: "4242"`, `cardNetwork: "VISA"`, `referenceNo: "RRN123456"`; post it | 201 then 200; `mode: card`, `cardNetwork: "visa"`, other details as sent, `upiId: null` | Pass. Card receipt create 201 (cardLast4 4242, cardNetwork VISA stored as visa, referenceNo RRN123456, upiId null). Post 200. GET shows the same values. |
+| P2 | Receipt | Card receipt with all four details `null` | 201, all four `null` | Pass. Card receipt with all four details null: 201, all four null. |
+| P3 | Payment | UPI payment with `referenceNo: "UTR432198765432"`, `upiId: "supplier@okaxis"`; another with both `""` | 201; second has both `null` | Pass. UPI payment with referenceNo UTR432198765432 and upiId supplier@okaxis: 201, details kept. UPI payment with both empty strings: 201, both null. |
+| P4 | Payment | Bank payment with `referenceNo: "NEFT998877"`; card payment with `cardLast4: "0005"`, `cardNetwork: "rupay"` | 201 each, details as sent | Pass. Bank payment with referenceNo NEFT998877: 201. Card payment with cardLast4 0005 and cardNetwork rupay: 201, details kept. |
+| P5 | Validation | `cardLast4` `"123"`, `"12345"`, `"12ab"`, number `4242`; `cardNetwork: "diners"`; `upiId: "not-a-vpa"` and `"ravi kumar@okhdfc"`; `referenceNo` of 101 characters; `mode: "cheque"` | 400 each with a message naming the field | Pass. All 9 cases 400 naming the field: cardLast4 "123", "12345", "12ab" -> "cardLast4 must be 4 digits"; cardLast4 number 4242 -> "cardLast4 must be a string"; cardNetwork diners -> "cardNetwork must be visa, mastercard, rupay, amex, or other"; upiId not-a-vpa and "ravi kumar@okhdfc" -> "upiId must be a UPI ID like name@bank, at most 100 characters"; referenceNo of 101 characters -> "referenceNo must be at most 100 characters"; mode cheque -> "mode must be cash, upi, card, or bank". |
+| P6 | Mode fit | `cardLast4` on upi; `upiId` on card; `referenceNo` on cash; `upiId` on bank; `cardNetwork` on bank | 400 "... is only allowed for card mode" / "upi mode" / "... is not allowed for cash mode" | Pass. cardLast4 on upi: "cardLast4 is only allowed for card mode". upiId on card: "upiId is only allowed for upi mode". referenceNo on cash: "referenceNo is not allowed for cash mode". upiId on bank: "upiId is only allowed for upi mode". cardNetwork on bank: "cardNetwork is only allowed for card mode". All 400. |
+| P7 | Draft switch | Card draft receipt (`4242`, `visa`, `RRN1`) PATCH `{ mode: "upi" }` | 200, `referenceNo: "RRN1"`, card fields `null` | Pass. Card draft (4242, visa, RRN1) PATCH mode upi: 200. referenceNo RRN1 kept; cardLast4 and cardNetwork null. |
+| P8 | Draft switch | Then PATCH `{ mode: "cash", referenceNo: "ABC" }`; then `{ mode: "cash" }` | 400; then 200 with all four `null` | Pass. PATCH mode cash with referenceNo ABC: 400 "referenceNo is not allowed for cash mode". PATCH mode cash alone: 200, all four null. |
+| P9 | Posted | PATCH a posted receipt or payment with any detail | 400 "posted ... cannot be changed" | Pass. PATCH posted receipt: 400 "posted receipt cannot be changed". PATCH posted payment: 400 "posted payment cannot be changed". |
+| P10 | POS split | Cash customer sale of 300 with receipts cash 100, card 100 (`4242`, `Mastercard`, `RRN777`), upi 100 (`walkin@ybl`, `UTR777`); post; GET it | All three posted with details intact; `cardNetwork: "mastercard"` | Pass. Cash customer sale of 300 (retail inclusive) with cash 100, card 100 (4242, Mastercard stored as mastercard, RRN777), upi 100 (walkin@ybl, UTR777). Posted 200; GET shows all three posted with details. Receipts come back in a different order from the input, which the plan allows. |
+| P11 | Purchase | Purchase bill with inline card (`1234`, `rupay`) and upi (`supplier@okaxis`, `UTR888`) payments; post; GET it | Both posted with details intact | Pass. Purchase bill with inline card (1234, rupay) and upi (supplier@okaxis, UTR888) payments: draft 201, post 200, details intact on GET. Order differs from input (allowed). |
+| P12 | Read | `GET /receipts?saleInvoiceId=`, `GET /payments/{id}` | Details on each row | Pass. GET /receipts?saleInvoiceId= 200: each row has mode and the four fields. GET /payments/{id} 200 with details (card 0005, rupay). |
+| P13 | Print | `GET /receipts/{id}/print` and `GET /payments/{id}/print` for card ones | `mode: "card"` and all four detail fields | Pass. Receipt print: mode card, referenceNo RRN123456, cardLast4 4242, cardNetwork visa. Payment print (card 0005 rupay): all four fields present. |
+| P14 | Ledger | `GET /customer-balances/{id}` and `GET /supplier-balances/{id}` | `receipts[]` / `payments[]` rows carry the four details | Pass. Customer balance receipts[] (card, RRN123456, 4242, visa) and supplier balance payments[] (UPI, bank, card rows) carry the four fields. |
+| P15 | Swagger | `/mretail/api/docs`: receipt and payment bodies, inline `receipts[]` / `payments[]`, and responses for receipts, payments, and their prints | `mode` enum has `card`; the four detail fields show on requests and responses | Pass. Swagger: payment and receipt mode enum is cash, upi, card, bank. The four fields are in POST/PATCH bodies and in GET responses for receipts and payments, and in both prints. Inline receipts[] (sale GET) and payments[] (purchase GET) list the four fields in both request and response items. |
+
+## v1.1.1 results (Dec 9)
+
+Result: 15 of 15 pass. No code bug found.
+
+Setup and notes for the reader:
+
+- Migration 009 was not applied on the dev DB at the start. Every receipt and payment create returned 500, and the API log said `column "reference_no" of relation "receipts" doesnot exist`. The report said to run the migration first, so the first test run hit this. I ran `npm run db:migrate` (it applied `009_card_upi_payment_details.sql`). The dev server reloads on file change, so the API came back on its own. Put the migration step ahead of any future test round.
+- Test shop: `TEST V111 Shop` (company `82c2e607-75b1-453e-9c98-7db1a35cda74`, GSTIN `27ABCDE5691G1ZD`, state 27). Created fresh. Uses the built-in Cash customer (`isCash` true) for P10. Demo, Sharma, and the other TEST shops were not touched.
+- Left as drafts on purpose: P2 card receipt (100) and the P7 receipt (cash, 10, after the P8 switch). Delete them if the shop is reused.
+- Order of inline receipts[] and payments[] in responses differs from the request order (P10, P11). The plan says this is allowed.
+- Review (coding agent, Dec 9): results match the code. Migration 009 checked on dev after this run: each of `payments` and `receipts` has one `mode` check (cash, upi, card, bank) plus the details-to-mode check, the old `001` checks are gone, and older rows have null details. Not covered by this run but covered by the e2e suite: clearing one detail with `""` on PATCH, refusing `cardNumber`, and a mode mismatch in a sale's inline `receipts[]`. Process note: dev migrations are run by the user; a tester should stop and ask rather than run `db:migrate`.
+
 ## Client readiness (backend)
 
 Checked on Dec 2, 2026 against the API restarted at 3:42 PM. These map to the "Rate limits", "API" and "Done when" sections of `v1-steps.md`.
@@ -826,6 +871,10 @@ Checked on Dec 2, 2026 against the API restarted at 3:42 PM. These map to the "R
 | Uninvited Mahiruho user can sign in, create a shop as owner, and post in it | Dec 2: `tanmoy.duke@gmail.com` (not a member of any company) signed in. `GET /companies` returned `[]`. `POST /companies` returned 201 with `role: "owner"` (`TEST M4UN Shop`). Product 201, opening stock draft 201, post 200 (`OS/2026-27/0001`), stock row shows 5 on hand. `GET` on Demo Medical Store returned 404 "Company not found" (by design) | Verified |
 
 ## Next steps
+
+Updated Dec 9: v1.1 (MRP, service price, bill discount; migration 008) and v1.1.1 (card mode and payment details; migration 009) are built, applied on dev, and tested (24 of 25 then the Swagger fix, and 15 of 15). The e2e suite passes 85 of 85. The client contracts are section 5 of each plan, with notes for the product manager in section 6 of each.
+
+The items below are from the Dec 2 v1 round.
 
 1. Backend is ready for the client. Every "Done when" item in `v1-steps.md` now has evidence in this report; the line GST override was the last gap, checked on Dec 2. Not explicitly tested: supplier credit applied on a later purchase (an API step, not a Done-when item). The cash customer on `TEST M4UN Shop` was not checked either. Checked from the main account (`gaurav.singh@mahiruho.com`) on Dec 2: `GET /companies/{TEST M4UN Shop}` and its stock return 404 "Company not found". Demo returns 200. The main account's company list is Demo, Sharma and `TEST M3RT Company`, with no M4UN shop.
 2. The Swagger UI "Schema" tab was checked by the coding agent, not by me. I checked the schemas in `docs-json` (all 24 bodies).

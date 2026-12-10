@@ -98,6 +98,7 @@ Posted documents are immutable. A draft can be edited and deleted. Stock and bal
 - An invoice can be part-paid at the counter. The rest stays on credit.
 - Receipt amount cannot exceed the remaining due on that invoice. Same rule for a payment against a purchase bill.
 - Receipt and payment never change stock or GST.
+- Mode is cash, UPI, card, or bank. Optional details: a reference (UTR, RRN, auth code, or bank reference) for anything but cash, a UPI ID for UPI, and the card's last 4 digits and network for card. Full card numbers, CVV, and expiry are never taken.
 
 ### Sale invoice
 

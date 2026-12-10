@@ -69,10 +69,17 @@ const bodies: Record<string, unknown> = {
     discountAmount: 20,
     creditToApply: 0,
     lines: [{ productId: ID, unitId: ID, qty: 10, rate: 100, discountAmount: 0, mrp: 150, gstPercent: 12, batchNo: "PCM2611", expiryDate: "2028-06-30" }],
-    payments: [{ mode: "bank", amount: 500 }],
+    payments: [{ mode: "bank", amount: 500, referenceNo: "NEFT998877" }],
   },
-  "PATCH /companies/{companyId}/purchase-bills/{id}": { payments: [{ mode: "upi", amount: 1120 }] },
-  "POST /companies/{companyId}/payments": { purchaseBillId: ID, docDate: "2026-11-30", mode: "upi", amount: 620 },
+  "PATCH /companies/{companyId}/purchase-bills/{id}": { payments: [{ mode: "upi", amount: 1120, upiId: "supplier@okaxis" }] },
+  "POST /companies/{companyId}/payments": {
+    purchaseBillId: ID,
+    docDate: "2026-11-30",
+    mode: "upi",
+    amount: 620,
+    referenceNo: "UTR432198765432",
+    upiId: "supplier@okaxis",
+  },
   "PATCH /companies/{companyId}/payments/{id}": { amount: 600 },
   "POST /companies/{companyId}/debit-notes": {
     purchaseBillId: ID,
@@ -94,10 +101,21 @@ const bodies: Record<string, unknown> = {
       { productId: ID, unitId: ID, qty: 2, rate: 112, discountAmount: 0 },
       { productId: ID, unitId: ID, qty: 1, rate: 30, lotId: ID },
     ],
-    receipts: [{ mode: "cash", amount: 254 }],
+    receipts: [
+      { mode: "cash", amount: 154 },
+      { mode: "card", amount: 100, cardLast4: "4242", cardNetwork: "visa", referenceNo: "RRN123456" },
+    ],
   },
   "PATCH /companies/{companyId}/sale-invoices/{id}": { taxMode: "exclusive", receipts: [{ mode: "upi", amount: 100 }] },
-  "POST /companies/{companyId}/receipts": { saleInvoiceId: ID, docDate: "2026-11-30", mode: "cash", amount: 100 },
+  "POST /companies/{companyId}/receipts": {
+    saleInvoiceId: ID,
+    docDate: "2026-11-30",
+    mode: "card",
+    amount: 100,
+    cardLast4: "4242",
+    cardNetwork: "visa",
+    referenceNo: "RRN123456",
+  },
   "PATCH /companies/{companyId}/receipts/{id}": { amount: 80 },
   "POST /companies/{companyId}/credit-notes": {
     saleInvoiceId: ID,
@@ -137,7 +155,16 @@ const stateCode = text("2-digit GST state code, e.g. 27 Maharashtra, 29 Karnatak
 const hsn = text("HSN for goods or SAC for services: 4, 6, or 8 digits");
 const gstPercent = choice([0, 5, 12, 18, 28], "GST slab");
 const taxMode = choice(["inclusive", "exclusive"], "inclusive: rate includes GST; exclusive: GST is added");
-const mode = choice(["cash", "upi", "bank"]);
+const mode = choice(["cash", "upi", "card", "bank"]);
+const cardNetworks = ["visa", "mastercard", "rupay", "amex", "other"];
+const paymentDetails = {
+  referenceNo: nullable(text("UTR, RRN, auth code, or bank reference; up to 100 characters. Not for cash")),
+  upiId: nullable(text("payer or payee UPI ID like name@bank; upi only")),
+  cardLast4: nullable(text("last 4 digits of the card; card only. Never send the full card number, CVV, or expiry")),
+  cardNetwork: nullable(choice(cardNetworks, "card only; any case, saved in lower case")),
+};
+const detailsRule =
+  "Optional details must fit the mode; \"\" or null clears one. On a draft update, details not sent stay when they fit the new mode and are cleared otherwise.";
 const qty = { type: "number", minimum: 0, exclusiveMinimum: true, description: "in the line unit, up to 3 decimals" };
 const docLock = "Draft only; a posted document cannot change.";
 
@@ -216,7 +243,10 @@ const openingLine = object(
   ["productId", "unitId", "qty", "unitCost"],
 );
 const openingStock = object({ docDate: day(), note: text(), lines: list(openingLine) }, ["docDate"]);
-const money = object({ mode, amount: amount("rupees"), docDate: day("defaults to the document date"), note: text() }, ["mode", "amount"]);
+const money = {
+  ...object({ mode, amount: amount("rupees"), docDate: day("defaults to the document date"), note: text(), ...paymentDetails }, ["mode", "amount"]),
+  description: detailsRule,
+};
 const purchaseLine = object(
   {
     productId: id("physical product"),
@@ -250,12 +280,15 @@ const purchaseBill = object(
   },
   ["supplierId", "docDate"],
 );
-const payment = object({ purchaseBillId: id("posted purchase bill"), docDate: day(), mode, amount: amount("at most the bill due"), note: text() }, [
-  "purchaseBillId",
-  "docDate",
-  "mode",
-  "amount",
-]);
+const payment = {
+  ...object({ purchaseBillId: id("posted purchase bill"), docDate: day(), mode, amount: amount("at most the bill due"), note: text(), ...paymentDetails }, [
+    "purchaseBillId",
+    "docDate",
+    "mode",
+    "amount",
+  ]),
+  description: detailsRule,
+};
 const noteLine = (sourceLine: string, source: string) =>
   object(
     {
@@ -299,12 +332,15 @@ const saleInvoice = object(
   },
   ["customerId", "docDate"],
 );
-const receipt = object({ saleInvoiceId: id("posted sale invoice"), docDate: day(), mode, amount: amount("at most the invoice due"), note: text() }, [
-  "saleInvoiceId",
-  "docDate",
-  "mode",
-  "amount",
-]);
+const receipt = {
+  ...object({ saleInvoiceId: id("posted sale invoice"), docDate: day(), mode, amount: amount("at most the invoice due"), note: text(), ...paymentDetails }, [
+    "saleInvoiceId",
+    "docDate",
+    "mode",
+    "amount",
+  ]),
+  description: detailsRule,
+};
 const creditNote = object({ saleInvoiceId: id("posted sale invoice"), docDate: day(), note: text(), lines: list(noteLine("saleLineId", "sale invoice")) }, [
   "saleInvoiceId",
   "docDate",
@@ -339,13 +375,13 @@ const schemas: Record<string, Schema> = {
   "POST /companies/{companyId}/purchase-bills": purchaseBill,
   "PATCH /companies/{companyId}/purchase-bills/{id}": partial(purchaseBill, `${docLock} lines and payments each replace the whole list.`),
   "POST /companies/{companyId}/payments": payment,
-  "PATCH /companies/{companyId}/payments/{id}": partial(payment, docLock, ["purchaseBillId"]),
+  "PATCH /companies/{companyId}/payments/{id}": partial(payment, `${docLock} ${detailsRule}`, ["purchaseBillId"]),
   "POST /companies/{companyId}/debit-notes": debitNote,
   "PATCH /companies/{companyId}/debit-notes/{id}": partial(debitNote, `${docLock} lines replaces all lines.`, ["purchaseBillId"]),
   "POST /companies/{companyId}/sale-invoices": saleInvoice,
   "PATCH /companies/{companyId}/sale-invoices/{id}": partial(saleInvoice, `${docLock} lines and receipts each replace the whole list.`),
   "POST /companies/{companyId}/receipts": receipt,
-  "PATCH /companies/{companyId}/receipts/{id}": partial(receipt, docLock, ["saleInvoiceId"]),
+  "PATCH /companies/{companyId}/receipts/{id}": partial(receipt, `${docLock} ${detailsRule}`, ["saleInvoiceId"]),
   "POST /companies/{companyId}/credit-notes": creditNote,
   "PATCH /companies/{companyId}/credit-notes/{id}": partial(creditNote, `${docLock} lines replaces all lines.`, ["saleInvoiceId"]),
 };
@@ -363,7 +399,38 @@ const page = (item: Schema): Schema => out({ items: list(item), total: num, limi
 const money4 = { taxableValue: num, cgstAmount: num, sgstAmount: num, igstAmount: num, lineTotal: num };
 const docTotals = { taxableTotal: num, cgstTotal: num, sgstTotal: num, igstTotal: num, roundOff: num, grandTotal: num };
 const docHeader = { id: str, status: docStatus, docNo: optStr, docDate: str, fy: optStr, taxMode, supplyType, note: str };
-const voucherOut = out({ id: str, status: docStatus, docNo: optStr, docDate: str, mode, amount: num, note: str });
+const detailsOut = { referenceNo: optStr, upiId: optStr, cardLast4: optStr, cardNetwork: nullable(choice(cardNetworks)) };
+const voucherOut = out({ id: str, status: docStatus, docNo: optStr, docDate: str, mode, amount: num, note: str, ...detailsOut });
+const receiptOut = out({
+  id: str,
+  saleInvoiceId: str,
+  saleInvoiceDocNo: optStr,
+  customerName: str,
+  status: docStatus,
+  docNo: optStr,
+  docDate: str,
+  fy: optStr,
+  mode,
+  amount: num,
+  note: str,
+  due: { type: "number", description: "what is still due on the sale invoice" },
+  ...detailsOut,
+});
+const paymentOut = out({
+  id: str,
+  purchaseBillId: str,
+  purchaseBillDocNo: optStr,
+  supplierName: str,
+  status: docStatus,
+  docNo: optStr,
+  docDate: str,
+  fy: optStr,
+  mode,
+  amount: num,
+  note: str,
+  due: { type: "number", description: "what is still due on the purchase bill" },
+  ...detailsOut,
+});
 
 const productOut = out({
   id: str,
@@ -538,6 +605,21 @@ const printOut = out({
   discountAmount: { type: "number", description: "bill discount; 0 on credit and debit notes" },
   ...docTotals,
 });
+const voucherPrintOut = out({
+  kind: choice(["receipt", "payment"]),
+  id: str,
+  docNo: str,
+  docDate: str,
+  mode,
+  amount: num,
+  note: str,
+  ...detailsOut,
+  sourceDocNo: str,
+  sourceDocDate: str,
+  sourceGrandTotal: num,
+  company: out({ legalName: str, gstin: str, address: str, stateCode: str, stateName: str, phone: str }),
+  party: printParty,
+});
 
 const responses: Record<string, Schema> = {
   "GET /companies/{companyId}/products": page(productOut),
@@ -555,9 +637,15 @@ crud("/companies/{companyId}/purchase-bills", purchaseBillOut);
 crud("/companies/{companyId}/sale-invoices", saleInvoiceOut);
 crud("/companies/{companyId}/credit-notes", creditNoteOut);
 crud("/companies/{companyId}/debit-notes", debitNoteOut);
+crud("/companies/{companyId}/receipts", receiptOut);
+crud("/companies/{companyId}/payments", paymentOut);
+responses["GET /companies/{companyId}/receipts"] = page(receiptOut);
+responses["GET /companies/{companyId}/payments"] = page(paymentOut);
 for (const doc of ["sale-invoices", "credit-notes", "purchase-bills", "debit-notes"]) {
   responses[`GET /companies/{companyId}/${doc}/{id}/print`] = printOut;
 }
+responses["GET /companies/{companyId}/receipts/{id}/print"] = voucherPrintOut;
+responses["GET /companies/{companyId}/payments/{id}/print"] = voucherPrintOut;
 
 type Query = { name: string; description: string; type?: "string" | "integer" | "boolean" };
 
