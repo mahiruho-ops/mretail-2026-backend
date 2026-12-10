@@ -37,6 +37,8 @@ import { ProductsService } from "./products/products.service";
 import { RateLimiter } from "./rate-limit/rate-limiter";
 import { RateLimitGuard } from "./rate-limit/rate-limit.guard";
 import { RedisClient } from "./redis/redis.client";
+import { ReportsController } from "./reports/reports.controller";
+import { ReportsService } from "./reports/reports.service";
 import { DashboardController } from "./dashboard/dashboard.controller";
 import { DashboardService } from "./dashboard/dashboard.service";
 import { DocumentSeriesController } from "./document-series/document-series.controller";
@@ -76,6 +78,7 @@ import { UnitsService } from "./units/units.service";
     StockController,
     BalanceController,
     PrintController,
+    ReportsController,
   ],
   providers: [
     Database,
@@ -102,6 +105,7 @@ import { UnitsService } from "./units/units.service";
     StockService,
     BalanceService,
     PrintService,
+    ReportsService,
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: RateLimitGuard },
   ],

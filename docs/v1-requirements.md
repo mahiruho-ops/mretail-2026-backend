@@ -146,6 +146,18 @@ A sale invoice or purchase bill may also carry a bill discount (`discountAmount`
 - Customer = posted sale invoices − receipts − credit notes.
 - Supplier = posted purchase bills − payments − debit notes.
 
+## Reports
+
+Added in v1.2 (`docs/v1.2-reports-api-plan.md`). All are read-only and count posted documents only.
+
+- Sales: posted sale invoices in a date range, with paid, credit note and due amounts. Paid counts posted receipts and credit applied from earlier credit notes.
+- Purchases: posted purchase bills in a date range, with paid, debit note and due amounts.
+- Stock: current stock per product, valued at lot cost. Lots that expired before the as-of date count as expired, the rest as sellable.
+- Expiry: lots with stock and an expiry date, marked expired, expiring soon (within 30 days by default) or valid.
+- The summary covers every row that matches the filters, not just the current page.
+- With one customer or supplier chosen, the sales or purchase report also shows that party's unapplied credit across all dates.
+- Each report exports to Excel or PDF, up to 10,000 rows. Above that, the export asks the user to narrow the filters. The PDF prints Hindi (Devanagari) names and the `₹` sign.
+
 ## Screens in v1
 
 - Products, customers, suppliers, staff, company settings.

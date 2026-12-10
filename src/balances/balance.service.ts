@@ -42,7 +42,7 @@ const supplierBalanceSql = `
   - COALESCE((SELECT SUM(d.grand_total) FROM debit_notes d WHERE d.supplier_id = s.id AND d.company_id = s.company_id AND d.status = 'posted'), 0)
 `;
 
-const supplierCreditSql = `
+export const supplierCreditSql = `
   COALESCE((
     SELECT SUM(GREATEST(0,
       COALESCE((SELECT SUM(amount) FROM payments p WHERE p.purchase_bill_id = b.id AND p.status = 'posted'), 0)

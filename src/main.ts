@@ -27,6 +27,7 @@ async function bootstrap() {
       callback(null, false);
     },
     credentials: true,
+    exposedHeaders: ["Content-Disposition"],
   });
   app.setGlobalPrefix(`${basePath}/api`);
   app.useGlobalFilters(new DatabaseConflictFilter(app.get(HttpAdapterHost).httpAdapter));

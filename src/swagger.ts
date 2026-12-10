@@ -647,6 +647,138 @@ for (const doc of ["sale-invoices", "credit-notes", "purchase-bills", "debit-not
 responses["GET /companies/{companyId}/receipts/{id}/print"] = voucherPrintOut;
 responses["GET /companies/{companyId}/payments/{id}/print"] = voucherPrintOut;
 
+const reportOut = (report: string, filters: Record<string, Schema>, summary: Record<string, Schema>, row: Record<string, Schema>): Schema =>
+  out({
+    meta: out({
+      report: choice([report]),
+      generatedAt: str,
+      company: out({ legalName: str, gstin: str, address: str, stateCode: str, stateName: str, phone: str }),
+      filters: out(filters),
+    }),
+    summary: { ...out(summary), description: "totals over every matching row, not just this page" },
+    items: list(out(row)),
+    total: num,
+    limit: num,
+    offset: num,
+  });
+const numbers = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, num]));
+const documentRow = {
+  id: str,
+  docDate: str,
+  docNo: str,
+  taxMode,
+  supplyType: choice(["intra", "inter"]),
+  ...numbers(["discountAmount", "taxableTotal", "cgstTotal", "sgstTotal", "igstTotal", "totalTax", "roundOff", "grandTotal"]),
+  paidAmount: { type: "number", description: "posted payments plus credit applied to this document" },
+};
+const documentSummary = numbers(["discountTotal", "taxableTotal", "cgstTotal", "sgstTotal", "igstTotal", "totalTax", "roundOffTotal", "grandTotal", "paidTotal", "dueTotal"]);
+const paymentStatus = choice(["all", "paid", "due"]);
+const unappliedCreditTotal = (party: string) =>
+  nullable({ type: "number", description: `the ${party}'s unapplied credit across all dates, as on its balance; null unless ${party}Id is given` });
+responses["GET /companies/{companyId}/reports/sales"] = reportOut(
+  "sales",
+  { fromDate: str, toDate: str, saleType: optStr, supplyType: optStr, customerId: optStr, customerName: optStr, staffId: optStr, staffName: optStr, paymentStatus },
+  { ...numbers(["invoiceCount", "retailCount", "wholesaleCount", "creditNoteTotal"]), ...documentSummary, unappliedCreditTotal: unappliedCreditTotal("customer") },
+  {
+    ...documentRow,
+    customerId: str,
+    customerName: str,
+    customerGstin: optStr,
+    staffName: optStr,
+    saleType: choice(["retail", "wholesale"]),
+    creditNoteAmount: { type: "number", description: "posted credit notes on this invoice" },
+    dueAmount: { type: "number", description: "grandTotal - paidAmount - creditNoteAmount, never below 0" },
+  },
+);
+responses["GET /companies/{companyId}/reports/purchases"] = reportOut(
+  "purchases",
+  { fromDate: str, toDate: str, supplyType: optStr, supplierId: optStr, supplierName: optStr, paymentStatus },
+  { ...numbers(["billCount", "debitNoteTotal"]), ...documentSummary, unappliedCreditTotal: unappliedCreditTotal("supplier") },
+  {
+    ...documentRow,
+    supplierId: str,
+    supplierName: str,
+    supplierGstin: optStr,
+    debitNoteAmount: { type: "number", description: "posted debit notes on this bill" },
+    dueAmount: { type: "number", description: "grandTotal - paidAmount - debitNoteAmount, never below 0" },
+  },
+);
+responses["GET /companies/{companyId}/reports/stock"] = reportOut(
+  "stock",
+  { asOfDate: str, search: optStr, stockStatus: choice(["in_stock", "zero_stock", "all"]), gstPercent: optNum, isActive: choice(["true", "false", "all"]) },
+  numbers([
+    "productCount",
+    "inStockProductCount",
+    "zeroStockProductCount",
+    "totalQtyOnHand",
+    "totalSellableQty",
+    "totalExpiredQty",
+    "totalStockValueAtCost",
+    "totalSellableValueAtCost",
+    "totalExpiredValueAtCost",
+  ]),
+  {
+    productId: str,
+    sku: str,
+    productName: str,
+    hsn: str,
+    gstPercent: num,
+    unitCode: str,
+    unitName: str,
+    isActive: bool,
+    activeLotCount: num,
+    qtyOnHand: { type: "number", description: "in the product base unit" },
+    sellableQty: { type: "number", description: "lots with no expiry or expiring on or after asOfDate" },
+    expiredQty: { type: "number", description: "lots that expired before asOfDate" },
+    avgUnitCost: { type: "number", description: "stockValueAtCost / qtyOnHand, 2 decimals; 0 with no stock" },
+    ...numbers(["stockValueAtCost", "sellableValueAtCost", "expiredValueAtCost"]),
+    nextLotMrp: nullable({ type: "number", description: "MRP per base unit, 4 decimals, of the lot a sale would pick next; null with none" }),
+  },
+);
+responses["GET /companies/{companyId}/reports/expiry"] = reportOut(
+  "expiry",
+  { asOfDate: str, withinDays: num, status: choice(["expired", "expiring_soon", "at_risk", "valid", "all"]), search: optStr },
+  numbers([
+    "lotCount",
+    "expiredLotCount",
+    "expiringSoonLotCount",
+    "validLotCount",
+    "totalQty",
+    "expiredQty",
+    "expiringSoonQty",
+    "totalValueAtCost",
+    "expiredValueAtCost",
+    "expiringSoonValueAtCost",
+  ]),
+  {
+    lotId: str,
+    productId: str,
+    sku: str,
+    productName: str,
+    batchNo: optStr,
+    expiryDate: str,
+    daysToExpiry: { type: "number", description: "negative when expired, 0 when it expires on asOfDate" },
+    expiryStatus: choice(["expired", "expiring_soon", "valid"]),
+    qtyOnHand: { type: "number", description: "in the product base unit" },
+    unitCode: str,
+    unitName: str,
+    unitCost: num,
+    mrp: lotMrp,
+    valueAtCost: num,
+    sourceType: choice(["purchase_bill", "opening_stock"]),
+    sourceId: str,
+    sourceDocNo: optStr,
+    sourceDocDate: optStr,
+  },
+);
+
+const exportFile =
+  "Downloads every matching row (up to 10,000; more gives 400) as an attachment named <report>-<dates>.<format>. Takes the same filters as the JSON report, without limit and offset.";
+const fileTypes = {
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pdf: "application/pdf",
+};
+
 type Query = { name: string; description: string; type?: "string" | "integer" | "boolean" };
 
 const paging: Query[] = [
@@ -733,6 +865,40 @@ const queries: Record<string, Query[]> = {
   "/companies/{companyId}/supplier-balances": [search, { name: "nonZero", description: "true to hide settled parties", type: "boolean" }, ...paging],
 };
 
+const reportPeriod: Query[] = [
+  { name: "fromDate", description: "YYYY-MM-DD, default the 1st of toDate's month" },
+  { name: "toDate", description: "YYYY-MM-DD, default today (IST)" },
+];
+const reportPaymentStatus: Query = { name: "paymentStatus", description: "all (default), paid (nothing due), or due" };
+const reportQueries: Record<string, Query[]> = {
+  sales: [
+    ...reportPeriod,
+    { name: "saleType", description: "retail or wholesale" },
+    { name: "supplyType", description: "intra or inter" },
+    { name: "customerId", description: "customer id of this shop" },
+    { name: "staffId", description: "staff id of this shop" },
+    reportPaymentStatus,
+  ],
+  purchases: [...reportPeriod, { name: "supplyType", description: "intra or inter" }, { name: "supplierId", description: "supplier id of this shop" }, reportPaymentStatus],
+  stock: [
+    { name: "asOfDate", description: "YYYY-MM-DD, default today (IST); lots expiring before it count as expired. Quantities are current stock" },
+    { name: "search", description: "product name, SKU, or HSN" },
+    { name: "stockStatus", description: "in_stock (default), zero_stock, or all" },
+    { name: "gstPercent", description: "0, 5, 12, 18, or 28", type: "integer" },
+    { name: "isActive", description: "true (default), false, or all" },
+  ],
+  expiry: [
+    asOfDate,
+    { name: "withinDays", description: "1 to 365, default 30; a lot expiring within this many days of asOfDate is expiring soon", type: "integer" },
+    { name: "status", description: "at_risk (default: expired and expiring soon), expired, expiring_soon, valid, or all" },
+    { name: "search", description: "product name, SKU, or batch" },
+  ],
+};
+for (const [report, list] of Object.entries(reportQueries)) {
+  queries[`/companies/{companyId}/reports/${report}`] = [...list, ...paging];
+  queries[`/companies/{companyId}/reports/${report}/export`] = [{ name: "format", description: "xlsx or pdf (required)" }, ...list];
+}
+
 export function setupSwagger(app: INestApplication, basePath: string, accessCookie: string): void {
   const prefix = `/${basePath}/api`;
   const config = new DocumentBuilder()
@@ -783,7 +949,11 @@ function describe(document: OpenAPIObject, prefix: string): void {
         delete operation.requestBody;
       }
       const response = responses[key];
-      if (response) {
+      if (route.endsWith("/export")) {
+        operation.description = exportFile;
+        const binary = { schema: { type: "string", format: "binary" } };
+        operation.responses = { 200: { description: "The report file", content: { [fileTypes.xlsx]: binary, [fileTypes.pdf]: binary } } };
+      } else if (response) {
         const code = Object.keys(operation.responses ?? {}).find((status) => status.startsWith("2")) ?? (method === "post" ? "201" : "200");
         operation.responses = { ...operation.responses, [code]: { description: "OK", content: { "application/json": { schema: response } } } };
       }
