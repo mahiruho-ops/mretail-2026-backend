@@ -62,6 +62,8 @@ A lot is created by a purchase line or by an opening-stock entry. A lot stores: 
 Legal name, address, state, GSTIN. State compared with the customer state chooses the tax split. Invoice number series and the default tax mode live on the shop.
 
 - Document numbers are `PREFIX/FY/0001`. The owner can change a type's prefix for a financial year until the first document of that type posts in that year. A new year keeps the last prefix.
+- Optional separate series for services (v1.3): when the shop turns it on, an all-service sale is numbered in its own series (default `SRV`) and a sale cannot mix physical products and services. Turning it off returns all sales to the invoice series; posted numbers never change.
+- The shop can have one logo (PNG or JPEG, up to 512 KB and 2048 by 2048 pixels). Prints and PDF reports show the current logo.
 
 - A signed-in user with no shop creates one and becomes its owner.
 - The same user can create another shop. Each request names the shop, and the user must be a member of it.
@@ -156,6 +158,7 @@ Added in v1.2 (`docs/v1.2-reports-api-plan.md`). All are read-only and count pos
 - Expiry: lots with stock and an expiry date, marked expired, expiring soon (within 30 days by default) or valid.
 - The summary covers every row that matches the filters, not just the current page.
 - With one customer or supplier chosen, the sales or purchase report also shows that party's unapplied credit across all dates.
+- The sales report splits what was paid on its invoices by mode (cash, UPI, card, bank) plus applied credit, whatever the payment date; the split adds up to the report's paid total. A report of cash collected by receipt date is a later item.
 - Each report exports to Excel or PDF, up to 10,000 rows. Above that, the export asks the user to narrow the filters. The PDF prints Hindi (Devanagari) names and the `₹` sign.
 
 ## Screens in v1

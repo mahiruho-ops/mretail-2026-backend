@@ -38,7 +38,8 @@ async function expectXlsx(user: Client, path: string, sheetName: string, dataRow
   await workbook.xlsx.load(file.body as any);
   const sheet = workbook.worksheets[0];
   assert.equal(sheet.name, sheetName);
-  assert.equal(sheet.rowCount, 5 + dataRows + 1);
+  const paymentSection = sheetName === "Sales Report" ? 9 : 0;
+  assert.equal(sheet.rowCount, 5 + dataRows + 1 + paymentSection);
   return sheet;
 }
 

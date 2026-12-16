@@ -1,5 +1,12 @@
 import ExcelJS from "exceljs";
-import { displayText, type CellKind, type ReportDocument } from "./report-layout";
+import {
+  displayText,
+  PAYMENT_BREAKDOWN_TITLE,
+  paymentModeLabels,
+  type CellKind,
+  type PaymentBreakdown,
+  type ReportDocument,
+} from "./report-layout";
 
 const HEADER_ROW = 5;
 
@@ -60,7 +67,34 @@ export async function excelReport(report: ReportDocument): Promise<Buffer> {
     if (format && index > 0) cell.numFmt = format;
   });
 
+  if (report.paymentBreakdown) paymentSection(sheet, report.paymentBreakdown);
+
   return Buffer.from(await workbook.xlsx.writeBuffer());
+}
+
+function paymentSection(sheet: ExcelJS.Worksheet, breakdown: PaymentBreakdown): void {
+  sheet.addRow([]);
+  sheet.addRow([PAYMENT_BREAKDOWN_TITLE]).font = { bold: true, size: 11 };
+  const header = sheet.addRow(["Mode", "Receipts", "Amount"]);
+  header.eachCell((cell, column) => {
+    cell.font = { bold: true, color: { argb: "FF1F1F1F" } };
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFECEBE5" } };
+    cell.border = { top: thin, bottom: thin, left: thin, right: thin };
+    cell.alignment = { horizontal: column === 1 ? "left" : "right" };
+  });
+  const rows: Array<[string, number | null, number]> = [
+    ...breakdown.byMode.map((row): [string, number, number] => [paymentModeLabels[row.mode], row.receiptCount, row.amount]),
+    ["Credit applied", breakdown.creditAppliedCount, breakdown.creditAppliedAmount],
+  ];
+  for (const values of rows) {
+    const row = sheet.addRow(values);
+    row.getCell(2).numFmt = numberFormats.int!;
+    row.getCell(3).numFmt = numberFormats.money!;
+  }
+  const total = sheet.addRow(["Total paid", null, breakdown.totalSettled]);
+  total.font = { bold: true };
+  total.getCell(3).numFmt = numberFormats.money!;
+  [1, 2, 3].forEach((column) => (total.getCell(column).border = { top: thin, bottom: thin }));
 }
 
 function cellValue(value: unknown, kind: CellKind): ExcelJS.CellValue {

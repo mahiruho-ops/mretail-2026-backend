@@ -49,9 +49,14 @@ export class DocumentSeriesService {
     const client = await this.database.pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query("SELECT id FROM company WHERE id = $1 FOR UPDATE", [companyId]);
+      const company = await client.query<{ separate_service_series: boolean }>(
+        "SELECT separate_service_series FROM company WHERE id = $1 FOR UPDATE",
+        [companyId],
+      );
       const current = await effective(client, companyId, fy);
-      const clash = current.find((series) => series.docType !== docType && series.prefix === prefix);
+      // The service series only holds its prefix while the company uses it; turning it on checks for a clash then.
+      const reserved = (series: DocumentSeries) => series.docType !== "service_sale_invoice" || company.rows[0].separate_service_series;
+      const clash = current.find((series) => series.docType !== docType && series.prefix === prefix && (reserved(series) || docType === "service_sale_invoice"));
       if (clash) throw new ConflictException(`prefix ${prefix} is already used by ${clash.docType} in ${fy}`);
       const mine = current.find((series) => series.docType === docType)!;
       if (!mine.editable) throw new BadRequestException(`a ${docType} is already posted in ${fy}; its prefix cannot change`);
@@ -73,7 +78,7 @@ export class DocumentSeriesService {
   }
 }
 
-async function effective(client: PoolClient, companyId: string, fy: string): Promise<DocumentSeries[]> {
+export async function effective(client: PoolClient, companyId: string, fy: string): Promise<DocumentSeries[]> {
   const rows = await client.query<SeriesRow>(
     `SELECT DISTINCT ON (doc_type) doc_type, fy, prefix, next_number
      FROM document_series

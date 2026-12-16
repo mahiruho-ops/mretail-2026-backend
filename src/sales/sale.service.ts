@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 import { knownFields } from "../common/body";
 import { isUuid, MembershipService } from "../company/membership.service";
 import { Database } from "../db/database";
-import { takeNumbers } from "../common/series";
+import { takeNumbers, type DocType } from "../common/series";
 import { addDateRange, likePattern } from "../common/query";
 import { taxLines } from "../common/bill-discount";
 import {
@@ -208,6 +208,7 @@ export class SaleService {
         [companyId, customerId, staffId, docDate, saleType, taxMode, note, discountAmount, creditToApply, userId],
       );
       await insertLines(client, companyId, inserted.rows[0].id, docDate, lines);
+      await seriesOf(client, companyId, inserted.rows[0].id);
       await insertReceipts(client, companyId, inserted.rows[0].id, userId, docDate, receipts);
       await recalculate(client, inserted.rows[0].id);
       await assertWithinMrp(client, inserted.rows[0].id);
@@ -264,6 +265,7 @@ export class SaleService {
         await client.query("DELETE FROM sale_lines WHERE sale_invoice_id = $1", [id]);
         const invoice = await client.query<{ doc_date: Date | string }>("SELECT doc_date FROM sale_invoices WHERE id = $1", [id]);
         await insertLines(client, companyId, id, day(invoice.rows[0].doc_date), lineInputs(input.lines));
+        await seriesOf(client, companyId, id);
       }
       if ("receipts" in input) {
         await client.query("DELETE FROM receipts WHERE sale_invoice_id = $1 AND status = 'draft'", [id]);
@@ -317,6 +319,7 @@ export class SaleService {
         [id],
       );
       if (lines.rows.length === 0) throw new BadRequestException("Sale invoice needs a line");
+      const docType = await seriesOf(client, companyId, id);
       for (const line of lines.rows) {
         if (!line.is_active) throw new BadRequestException("sale lines must be active products");
         if (line.type === "physical" && !line.lot_id) throw new BadRequestException("lot is required");
@@ -380,7 +383,7 @@ export class SaleService {
         await client.query("INSERT INTO sale_credit_applications (sale_invoice_id, amount) VALUES ($1, $2)", [id, due.rows[0].credit]);
       }
       const fy = financialYear(day(header.doc_date));
-      const [docNo] = await takeNumbers(client, companyId, "sale_invoice", fy, 1);
+      const [docNo] = await takeNumbers(client, companyId, docType, fy, 1);
       await client.query(
         `UPDATE sale_invoices i
          SET status = 'posted', doc_no = $2, fy = $3,
@@ -860,6 +863,24 @@ async function insertReceipts(client: PoolClient, companyId: string, invoiceId: 
       [companyId, invoiceId, receipt.docDate ?? invoiceDate, receipt.mode, receipt.amount, receipt.note, userId, ...detailValues(receipt)],
     );
   }
+}
+
+// With separate service series on, an all-service invoice is numbered in its own series and goods and
+// services cannot share an invoice. Checked on draft save and again at post, since the setting can change in between.
+async function seriesOf(client: PoolClient, companyId: string, invoiceId: string): Promise<DocType> {
+  const result = await client.query<{ separate: boolean; physical: boolean; service: boolean }>(
+    `SELECT co.separate_service_series AS separate,
+       EXISTS (SELECT 1 FROM sale_lines l JOIN products p ON p.id = l.product_id WHERE l.sale_invoice_id = $2 AND p.type = 'physical') AS physical,
+       EXISTS (SELECT 1 FROM sale_lines l JOIN products p ON p.id = l.product_id WHERE l.sale_invoice_id = $2 AND p.type = 'service') AS service
+     FROM company co WHERE co.id = $1`,
+    [companyId, invoiceId],
+  );
+  const { separate, physical, service } = result.rows[0];
+  if (!separate) return "sale_invoice";
+  if (physical && service) {
+    throw new BadRequestException("separate service series is on; put physical products and services on separate invoices");
+  }
+  return service ? "service_sale_invoice" : "sale_invoice";
 }
 
 async function assertCustomer(client: PoolClient, companyId: string, customerId: string): Promise<void> {

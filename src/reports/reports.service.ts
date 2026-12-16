@@ -5,7 +5,15 @@ import { addDays, dateParam, shopToday, withinDays } from "../common/dates";
 import { likePattern } from "../common/query";
 import { Database } from "../db/database";
 import { excelReport } from "./report-excel";
-import { layouts, type ReportCompany, type ReportDocument, type ReportName } from "./report-layout";
+import {
+  layouts,
+  paymentModeLabels,
+  type PaymentBreakdown,
+  type PaymentMode,
+  type ReportCompany,
+  type ReportDocument,
+  type ReportName,
+} from "./report-layout";
 import { pdfReport } from "./report-pdf";
 
 export const EXPORT_ROW_LIMIT = 10_000;
@@ -72,17 +80,19 @@ export class ReportsService {
     const limit = pageSize(input.limit);
     const offset = pageOffset(input.offset);
     const built = await this.build(report, companyId, input);
-    const [company, summary, rows] = await Promise.all([
+    const [company, summary, rows, paymentBreakdown] = await Promise.all([
       this.company(companyId),
       this.summary(companyId, built),
       this.database.pool.query(
         `SELECT * FROM (${built.rows}) r ORDER BY ${built.order} LIMIT $${built.values.length + 2} OFFSET $${built.values.length + 3}`,
         [companyId, ...built.values, limit, offset],
       ),
+      report === "sales" ? this.paymentBreakdown(companyId, built) : null,
     ]);
     return {
       meta: { report, generatedAt: new Date().toISOString(), company, filters: built.filters },
       summary,
+      ...(paymentBreakdown ? { paymentBreakdown } : {}),
       items: rows.rows.map((row) => toRow(row, built.numeric)),
       total: summary[layouts[report].countKey],
       limit,
@@ -99,11 +109,17 @@ export class ReportsService {
     const layout = layouts[report];
     const count = summary[layout.countKey] ?? 0;
     if (count > EXPORT_ROW_LIMIT) throw new BadRequestException("Export is limited to 10,000 rows; narrow the filters and try again");
-    const rows = await this.database.pool.query(`SELECT * FROM (${built.rows}) r ORDER BY ${built.order}`, [companyId, ...built.values]);
+    const [rows, paymentBreakdown, logo] = await Promise.all([
+      this.database.pool.query(`SELECT * FROM (${built.rows}) r ORDER BY ${built.order}`, [companyId, ...built.values]),
+      report === "sales" ? this.paymentBreakdown(companyId, built) : null,
+      format === "pdf" ? this.logo(companyId) : null,
+    ]);
     const document: ReportDocument = {
       title: layout.title,
       fileName: fileName(report, built.filters),
       company,
+      logo,
+      paymentBreakdown,
       lines: built.lines,
       generatedAt: `${new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 16).replace("T", " ")} IST`,
       columns: layout.columns,
@@ -134,6 +150,44 @@ export class ReportsService {
     const [creditSql, alias] = table === "customers" ? [customerCreditSql, "c"] : [supplierCreditSql, "s"];
     const result = await this.database.pool.query<{ credit: string }>(`SELECT (${creditSql}) AS credit FROM ${table} ${alias} WHERE ${alias}.id = $1`, [party.id]);
     return Number(result.rows[0].credit);
+  }
+
+  // Settlement of the report's invoices, split by how it was paid; receipts count whatever their own date.
+  // The modes plus applied credit add up to summary.paidTotal.
+  private async paymentBreakdown(companyId: string, built: Built): Promise<PaymentBreakdown> {
+    const values = [companyId, ...built.values];
+    const [receipts, credit] = await Promise.all([
+      this.database.pool.query<{ mode: PaymentMode; receipt_count: string; amount: string }>(
+        `SELECT r.mode, count(*) AS receipt_count, SUM(r.amount) AS amount
+         FROM receipts r JOIN (${built.rows}) s ON s.id = r.sale_invoice_id
+         WHERE r.status = 'posted'
+         GROUP BY r.mode`,
+        values,
+      ),
+      this.database.pool.query<{ credit_count: string; amount: string }>(
+        `SELECT count(*) AS credit_count, COALESCE(SUM(a.amount), 0) AS amount
+         FROM sale_credit_applications a JOIN (${built.rows}) s ON s.id = a.sale_invoice_id`,
+        values,
+      ),
+    ]);
+    const byMode = (Object.keys(paymentModeLabels) as PaymentMode[]).map((mode) => {
+      const row = receipts.rows.find((item) => item.mode === mode);
+      return { mode, receiptCount: Number(row?.receipt_count ?? 0), amount: Number(row?.amount ?? 0) };
+    });
+    const receiptsPaise = byMode.reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+    const creditPaise = Math.round(Number(credit.rows[0].amount) * 100);
+    return {
+      byMode,
+      receiptsTotal: receiptsPaise / 100,
+      creditAppliedCount: Number(credit.rows[0].credit_count),
+      creditAppliedAmount: creditPaise / 100,
+      totalSettled: (receiptsPaise + creditPaise) / 100,
+    };
+  }
+
+  private async logo(companyId: string): Promise<Buffer | null> {
+    const result = await this.database.pool.query<{ data: Buffer }>("SELECT data FROM company_logos WHERE company_id = $1", [companyId]);
+    return result.rows[0]?.data ?? null;
   }
 
   private async company(companyId: string): Promise<ReportCompany> {

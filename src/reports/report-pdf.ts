@@ -1,9 +1,20 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import PDFDocument from "pdfkit";
-import { displayText, type CellKind, type Column, type Kpi, type ReportDocument } from "./report-layout";
+import {
+  displayText,
+  PAYMENT_BREAKDOWN_TITLE,
+  paymentModeLabels,
+  type CellKind,
+  type Column,
+  type Kpi,
+  type PaymentBreakdown,
+  type ReportDocument,
+} from "./report-layout";
 
 const MARGIN = 32;
+const LOGO_WIDTH = 110;
+const LOGO_HEIGHT = 40;
 const FOOTER_SPACE = 50;
 const ROW_HEIGHT = 14;
 const HEADER_HEIGHT = 18;
@@ -72,9 +83,11 @@ function registerFonts(doc: Doc): void {
 function draw(doc: Doc, report: ReportDocument): void {
   const width = doc.page.width - 2 * MARGIN;
   const company = report.company;
+  const hasLogo = report.logo !== null && drawLogo(doc, report.logo, MARGIN + width - LOGO_WIDTH, MARGIN);
+  const headWidth = hasLogo ? width - LOGO_WIDTH - 12 : width;
   let y = MARGIN;
-  y = line(doc, company.legalName, y, { size: 14, weight: "bold", width });
-  y = line(doc, [`GSTIN: ${company.gstin}`, company.address, company.phone].filter(Boolean).join(" | "), y, { size: 8.5, color: MUTED, width }) + 5;
+  y = line(doc, company.legalName, y, { size: 14, weight: "bold", width: headWidth });
+  y = line(doc, [`GSTIN: ${company.gstin}`, company.address, company.phone].filter(Boolean).join(" | "), y, { size: 8.5, color: MUTED, width: headWidth }) + 5;
   y = line(doc, report.title, y, { size: 11, weight: "bold", width });
   for (const text of report.lines) y = line(doc, text, y, { size: 8.5, color: MUTED, width });
   y = line(doc, `(All amounts in INR) | Generated ${report.generatedAt}`, y, { size: 8.5, color: MUTED, width }) + 10;
@@ -87,6 +100,7 @@ function draw(doc: Doc, report: ReportDocument): void {
 
   if (report.rows.length === 0) {
     write(doc, "No records match the selected filters.", MARGIN, y, { size: 10, color: MUTED, width });
+    y += 16;
   } else {
     y = tableHeader(doc, columns, widths, y);
     for (const row of report.rows) {
@@ -106,10 +120,54 @@ function draw(doc: Doc, report: ReportDocument): void {
       doc.addPage();
       y = tableHeader(doc, columns, widths, MARGIN);
     }
-    totalsRow(doc, report, columns, widths, y, width);
+    y = totalsRow(doc, report, columns, widths, y, width);
   }
+  if (report.paymentBreakdown) paymentSection(doc, report.paymentBreakdown, y);
 
   footer(doc, report, width);
+}
+
+// A logo the PDF library cannot read is left out rather than failing the export.
+function drawLogo(doc: Doc, logo: Buffer, x: number, y: number): boolean {
+  try {
+    doc.image(logo, x, y, { fit: [LOGO_WIDTH, LOGO_HEIGHT], align: "right" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function paymentSection(doc: Doc, breakdown: PaymentBreakdown, y: number): void {
+  const columns: Column[] = [
+    { key: "mode", header: "Mode", kind: "text", width: 0 },
+    { key: "count", header: "Receipts", kind: "int", width: 0 },
+    { key: "amount", header: "Amount", kind: "money", width: 0 },
+  ];
+  const widths = [120, 60, 100];
+  const width = widths.reduce((sum, value) => sum + value, 0);
+  const rows: Array<[string, number, number]> = [
+    ...breakdown.byMode.map((row): [string, number, number] => [paymentModeLabels[row.mode], row.receiptCount, row.amount]),
+    ["Credit applied", breakdown.creditAppliedCount, breakdown.creditAppliedAmount],
+  ];
+  let top = y + 18;
+  if (top + 16 + HEADER_HEIGHT + (rows.length + 1) * ROW_HEIGHT + 4 > doc.page.height - FOOTER_SPACE) {
+    doc.addPage();
+    top = MARGIN;
+  }
+  write(doc, PAYMENT_BREAKDOWN_TITLE, MARGIN, top, { size: 9.5, weight: "bold", width });
+  top = tableHeader(doc, columns, widths, top + 16);
+  for (const [label, count, amount] of rows) {
+    cell(doc, label, MARGIN, top, widths[0], "text");
+    cell(doc, formatters.int.format(count), MARGIN + widths[0], top, widths[1], "int");
+    cell(doc, formatters.money.format(amount), MARGIN + widths[0] + widths[1], top, widths[2], "money");
+    top += ROW_HEIGHT;
+    doc.moveTo(MARGIN, top).lineTo(MARGIN + width, top).lineWidth(0.3).strokeColor(LINE).stroke();
+  }
+  doc.moveTo(MARGIN, top).lineTo(MARGIN + width, top).lineWidth(0.8).strokeColor(INK).stroke();
+  cell(doc, "Total paid", MARGIN, top + 2, widths[0], "text", "bold");
+  cell(doc, formatters.money.format(breakdown.totalSettled), MARGIN + widths[0] + widths[1], top + 2, widths[2], "money", "bold");
+  const bottom = top + ROW_HEIGHT + 4;
+  doc.moveTo(MARGIN, bottom).lineTo(MARGIN + width, bottom).lineWidth(0.8).strokeColor(INK).stroke();
 }
 
 function kpiStrip(doc: Doc, kpis: Kpi[], summary: Record<string, number | null>, y: number, width: number): number {
@@ -140,7 +198,7 @@ function tableHeader(doc: Doc, columns: Column[], widths: number[], y: number): 
   return y + HEADER_HEIGHT;
 }
 
-function totalsRow(doc: Doc, report: ReportDocument, columns: Column[], widths: number[], y: number, width: number): void {
+function totalsRow(doc: Doc, report: ReportDocument, columns: Column[], widths: number[], y: number, width: number): number {
   doc.moveTo(MARGIN, y).lineTo(MARGIN + width, y).lineWidth(0.8).strokeColor(INK).stroke();
   const firstTotal = columns.findIndex((column) => column.total);
   const labelWidth = widths.slice(0, firstTotal < 0 ? 1 : Math.max(1, firstTotal)).reduce((sum, value) => sum + value, 0);
@@ -152,6 +210,7 @@ function totalsRow(doc: Doc, report: ReportDocument, columns: Column[], widths: 
   });
   const bottom = y + ROW_HEIGHT + 4;
   doc.moveTo(MARGIN, bottom).lineTo(MARGIN + width, bottom).lineWidth(0.8).strokeColor(INK).stroke();
+  return bottom;
 }
 
 function footer(doc: Doc, report: ReportDocument, width: number): void {

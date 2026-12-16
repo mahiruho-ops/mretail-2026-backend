@@ -1,6 +1,15 @@
 import type { PoolClient } from "pg";
 
-export const docTypes = ["opening_stock", "purchase_bill", "payment", "debit_note", "sale_invoice", "receipt", "credit_note"] as const;
+export const docTypes = [
+  "opening_stock",
+  "purchase_bill",
+  "payment",
+  "debit_note",
+  "sale_invoice",
+  "service_sale_invoice",
+  "receipt",
+  "credit_note",
+] as const;
 export type DocType = (typeof docTypes)[number];
 
 export const defaultPrefixes: Record<DocType, string> = {
@@ -9,6 +18,7 @@ export const defaultPrefixes: Record<DocType, string> = {
   payment: "PAY",
   debit_note: "DN",
   sale_invoice: "INV",
+  service_sale_invoice: "SRV",
   receipt: "RCT",
   credit_note: "CN",
 };

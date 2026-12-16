@@ -179,6 +179,12 @@ const company = object(
     phone: text(),
     retailTaxMode: { ...taxMode, default: "inclusive" },
     wholesaleTaxMode: { ...taxMode, default: "exclusive" },
+    separateServiceSeries: {
+      ...flag(
+        "default false. When true, an all-service sale is numbered in the service_sale_invoice series (SRV) and a sale cannot mix physical products and services. Turning it on gives 409 if the service prefix is used by another document type this year",
+      ),
+      default: false,
+    },
   },
   ["legalName", "stateCode", "stateName", "gstin"],
 );
@@ -369,7 +375,7 @@ const schemas: Record<string, Schema> = {
       ["prefix"],
     ),
     description:
-      "docType is opening_stock, purchase_bill, payment, debit_note, sale_invoice, receipt, or credit_note. A prefix used by another type in the same year is refused. A later year starts with the latest earlier prefix.",
+      "docType is opening_stock, purchase_bill, payment, debit_note, sale_invoice, service_sale_invoice, receipt, or credit_note. service_sale_invoice (default SRV) is used only when the company's separateServiceSeries is on. A prefix used by another type in the same year is refused. A later year starts with the latest earlier prefix.",
   },
   "POST /companies/{companyId}/opening-stocks": openingStock,
   "PATCH /companies/{companyId}/opening-stocks/{id}": partial(openingStock, `${docLock} lines replaces all lines.`),
@@ -572,6 +578,26 @@ const debitNoteOut = out({
   lines: list(itemLine({ purchaseLineId: str, discountAmount: noteDiscount })),
 });
 const printParty = out({ name: str, gstin: optStr, address: str, stateCode: optStr, stateName: optStr });
+const logoFields = {
+  hasLogo: flag("true when GET /companies/{companyId}/logo has an image"),
+  logoUpdatedAt: nullable(text("when the logo last changed; add it to the logo URL (?v=...) so a new logo is not served from cache")),
+};
+const printCompany = out({ legalName: str, gstin: str, address: str, stateCode: str, stateName: str, phone: str, ...logoFields });
+const companyOut = out({
+  id: str,
+  role: str,
+  legalName: str,
+  address: str,
+  stateCode: str,
+  stateName: str,
+  gstin: str,
+  phone: str,
+  retailTaxMode: taxMode,
+  wholesaleTaxMode: taxMode,
+  separateServiceSeries: bool,
+  ...logoFields,
+  updatedAt: str,
+});
 const printOut = out({
   kind: choice(["sale_invoice", "credit_note", "purchase_bill", "debit_note"]),
   id: str,
@@ -583,7 +609,7 @@ const printOut = out({
   note: str,
   sourceDocNo: optStr,
   staffName: optStr,
-  company: out({ legalName: str, gstin: str, address: str, stateCode: str, stateName: str, phone: str }),
+  company: printCompany,
   party: printParty,
   lines: list(
     out({
@@ -618,7 +644,7 @@ const voucherPrintOut = out({
   sourceDocNo: str,
   sourceDocDate: str,
   sourceGrandTotal: num,
-  company: out({ legalName: str, gstin: str, address: str, stateCode: str, stateName: str, phone: str }),
+  company: printCompany,
   party: printParty,
 });
 
@@ -647,6 +673,16 @@ for (const doc of ["sale-invoices", "credit-notes", "purchase-bills", "debit-not
 }
 responses["GET /companies/{companyId}/receipts/{id}/print"] = voucherPrintOut;
 responses["GET /companies/{companyId}/payments/{id}/print"] = voucherPrintOut;
+responses["GET /companies"] = list(companyOut);
+for (const key of [
+  "GET /companies/{companyId}",
+  "POST /companies",
+  "PATCH /companies/{companyId}",
+  "PUT /companies/{companyId}/logo",
+  "DELETE /companies/{companyId}/logo",
+]) {
+  responses[key] = companyOut;
+}
 
 const reportOut = (report: string, filters: Record<string, Schema>, summary: Record<string, Schema>, row: Record<string, Schema>): Schema =>
   out({
@@ -691,6 +727,17 @@ responses["GET /companies/{companyId}/reports/sales"] = reportOut(
     dueAmount: { type: "number", description: "grandTotal - paidAmount - creditNoteAmount, never below 0" },
   },
 );
+(responses["GET /companies/{companyId}/reports/sales"].properties as Record<string, Schema>).paymentBreakdown = {
+  ...out({
+    byMode: list(out({ mode, receiptCount: num, amount: num })),
+    receiptsTotal: { type: "number", description: "sum of byMode amounts" },
+    creditAppliedCount: num,
+    creditAppliedAmount: { type: "number", description: "earlier credit applied to these invoices" },
+    totalSettled: { type: "number", description: "receiptsTotal + creditAppliedAmount; equals summary.paidTotal" },
+  }),
+  description:
+    "Payments against these invoices: posted receipts on every matching invoice (whatever the receipt date) by mode, always cash, upi, card, bank in that order, plus applied credit. Sales report only",
+};
 responses["GET /companies/{companyId}/reports/purchases"] = reportOut(
   "purchases",
   { fromDate: str, toDate: str, supplyType: optStr, supplierId: optStr, supplierName: optStr, paymentStatus },
@@ -775,6 +822,10 @@ responses["GET /companies/{companyId}/reports/expiry"] = reportOut(
 
 const exportFile =
   "Downloads every matching row (up to 10,000; more gives 400) as an attachment named <report>-<dates>.<format>. Takes the same filters as the JSON report, without limit and offset.";
+const logoUpload =
+  "Owner only. The body is the image file itself (not form data), sent with Content-Type image/png or image/jpeg. PNG or JPEG, up to 512 KB and 2048 by 2048 pixels; the file contents are checked, not just the header. Replaces any earlier logo; returns the company.";
+const logoDownload =
+  "Any member. Returns the image with an ETag; send it back as If-None-Match to get 304 when unchanged. Fetch it with credentials (the session cookie), for example into a blob URL.";
 const fileTypes = {
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   pdf: "application/pdf",
@@ -930,7 +981,7 @@ export function setupSwagger(app: INestApplication, basePath: string, accessCook
 function describe(document: OpenAPIObject, prefix: string): void {
   for (const [path, item] of Object.entries(document.paths)) {
     const route = path.startsWith(prefix) ? path.slice(prefix.length) : path;
-    for (const method of ["get", "post", "patch", "delete"] as const) {
+    for (const method of ["get", "post", "put", "patch", "delete"] as const) {
       const operation = item[method];
       if (!operation) continue;
       operation.tags = [tagOf(route)];
@@ -951,6 +1002,24 @@ function describe(document: OpenAPIObject, prefix: string): void {
         delete operation.requestBody;
       }
       const response = responses[key];
+      if (route === "/companies/{companyId}/logo") {
+        const binary = { schema: { type: "string", format: "binary" } };
+        const logoTypes = { "image/png": binary, "image/jpeg": binary };
+        if (method === "put") {
+          operation.description = logoUpload;
+          operation.requestBody = { required: true, content: logoTypes };
+        } else if (method === "get") {
+          operation.description = logoDownload;
+          operation.responses = {
+            200: { description: "The logo image", content: logoTypes },
+            304: { description: "Not modified (If-None-Match matched the ETag)" },
+            404: { description: "Company has no logo" },
+          };
+          continue;
+        } else {
+          operation.description = "Owner only. Removes the logo; returns the company.";
+        }
+      }
       if (route.endsWith("/export")) {
         operation.description = exportFile;
         const binary = { schema: { type: "string", format: "binary" } };
@@ -965,7 +1034,7 @@ function describe(document: OpenAPIObject, prefix: string): void {
 
 function tagOf(route: string): string {
   const parts = route.split("/").filter(Boolean);
-  if (parts[0] === "companies" && parts.length >= 3) return parts[2];
+  if (parts[0] === "companies" && parts.length >= 3) return parts[2] === "logo" ? "companies" : parts[2];
   if (parts[0] === "companies") return "companies";
   return "session";
 }
