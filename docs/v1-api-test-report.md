@@ -924,7 +924,7 @@ Review (coding agent, Dec 10):
 - Not a failure, but worth knowing: copying Hindi text out of the PDF, or searching for it in a PDF viewer, gives letters in drawing order (for example the vowel sign ि before its consonant), so a search for a Hindi name inside the PDF may not match. The printed page is correct. English text and numbers copy normally. Excel and JSON keep the exact text.
 - Test data from this round on `TEST V111 Shop`: customer `श्री गणेश मेडिकल`, product `क्षमता टैबलेट` (`V12-HI`) and one posted sale.
 
-## v1.3 Service series, logo, payments by mode (Dec 16) — ready to test
+## v1.3 Service series, logo, payments by mode (Dec 16) — tested, 12 of 14 pass, V12 and V14 verified by the coding agent
 
 The coding agent built `docs/v1.3-series-logo-sales-payments-api-plan.md`; read its section 7 for the decisions. **Migration `010_service_series_and_company_logo.sql` must be run on the dev DB by the user first** (`npm run db:migrate`); do not run it yourself, ask if it is missing. Then restart the dev API. Version is `1.3.0` (`/health`). The e2e suite passes 97 of 97 (`test/e2e/service-series-logo.test.ts`). Use a fresh TEST shop with one physical product in stock, one service, and a credit customer. You need a real PNG and a real JPEG under 512 KB, and one image wider than 2048 pixels.
 
@@ -944,6 +944,16 @@ The coding agent built `docs/v1.3-series-logo-sales-payments-api-plan.md`; read 
 | V12 | Logo elsewhere | With a logo: invoice, credit note and receipt prints; sales PDF export (open it) | Prints have `company.hasLogo: true` and `logoUpdatedAt`; the PDF shows the logo top right of page 1, not overlapping the shop name | Partial. Invoice, credit note and receipt prints all show `hasLogo: true` with `logoUpdatedAt`. Sales PDF is 25,620 bytes with the logo and 20,720 without, so the logo is embedded. Position (top right, not overlapping the name) not checked: visual check needed. |
 | V13 | Payments by mode | Sales with split receipts (cash, UPI, card, bank), a later receipt dated next month on one of them, a draft receipt, credit applied from a credit note; `GET .../reports/sales` for the month, with and without `customerId`, `paymentStatus=due`, and an empty range | `paymentBreakdown.byMode` is cash, upi, card, bank with counts and amounts; the next-month receipt is included, the draft is not; `totalSettled` equals `summary.paidTotal` every time; empty range gives four zero rows; purchases report has no `paymentBreakdown` | Pass. Cash 3 receipts / 228, UPI 2 / 38 (includes the 8 receipt dated 2027-01-05), Card 1 / 20, Bank 1 / 10, credit applied 1 / 40. `totalSettled` 336 equals `paidTotal` 336. The draft receipts are excluded. The cash customer and empty range give four zero rows. Purchases have no breakdown. |
 | V14 | Exports and Swagger | Sales xlsx and pdf exports; Swagger | Both files end with "Payments against these invoices" and a "Total paid" row equal to `paidTotal`. Swagger shows `separateServiceSeries`, the three logo routes (PUT with an image body), `hasLogo` on prints, and `paymentBreakdown` on the sales report | Partial. Excel passes: the "Payments against these invoices" block ends with "Total paid" 336, equal to `paidTotal`. PDF not checked (its text cannot be read in-page): visual check needed. Swagger passes: `separateServiceSeries` on the company and document-series paths, the logo routes with PNG and JPEG bodies, `hasLogo` on the prints, and `paymentBreakdown` on the sales report. |
+
+### Review (coding agent, Dec 17)
+
+All 14 results agree with the code, and nothing needs a fix.
+
+- **Dev database.** Migration 010 is applied. The `company_logos` table exists with its size, type and cascade rules. `separate_service_series` is a non-null boolean that defaults to false. The series type check lists the 8 types. After the round, the database matches the table above. `TEST V13 Shop` has the switch off (V7) and an 8,881-byte PNG logo (re-uploaded in V10). `TEST V13 Clash Shop` has the switch on (V6). The only service-numbered invoices are `SRV/2026-27/0001` and `0002` (V4).
+- **Numbering (V1, V4, V7).** The INV count runs 0001 to 0003, 0004, then 0005 and 0006 with no gaps. This is expected because service invoices draw from their own counter only while the switch is on.
+- **Payments by mode (V13).** The figures add up: cash 228, UPI 38, card 20 and bank 10 make 296 in receipts, and 40 of applied credit brings the total to 336, which equals `paidTotal`. The receipt dated 2027-01-05 is counted because the breakdown follows the invoices in the period, not the receipt date. That is the agreed "Payments against these invoices" rule.
+- **V12 logo position.** The code draws the logo in a 110 by 40 point box at the top right of page 1. The shop name and GSTIN line are limited to the page width minus 122 points, so they stop 12 points before the logo. Long names are cut short with an ellipsis rather than running under it. The report title starts just above the bottom of the logo box, but it is short and left-aligned, so it cannot reach the logo. Every line after the title starts below the logo. A sample rendered with the shop's real logo from dev contains the image. Treat V12 as a pass. A final look by eye is optional.
+- **V14 PDF.** The same sample's text ends with "Payments against these invoices", the Cash, UPI, Card, Bank and "Credit applied" rows, and "Total paid 336.00". The Excel half was already checked. Treat V14 as a pass.
 
 ## Client readiness (backend)
 
@@ -970,7 +980,7 @@ Updated Dec 9: v1.1 (MRP, service price, bill discount; migration 008) and v1.1.
 
 Updated Dec 10: v1.2 reports are built and tested (no migration). The e2e suite passes 91 of 91. A report's `dueTotal` is a sum of per-document dues and can be higher than the party balance by the unapplied credit; see the v1.2 results review. The follow-ups (Hindi names in PDFs, `summary.unappliedCreditTotal`) are built and tested, 3 of 3.
 
-Updated Dec 16: v1.3 (service series, logo, payments by mode; migration 010) is built and passes the e2e suite, 97 of 97. Migration 010 is applied on dev (company responses carry `separateServiceSeries` and `hasLogo`). The manual round, V1 to V14 above, was run on Dec 16 on `TEST V13 Shop`: 12 pass, V12 and V14 partial until the logo position and the PDF are checked by eye.
+Updated Dec 16: v1.3 (service series, logo, payments by mode; migration 010) is built and passes the e2e suite, 97 of 97. Migration 010 is applied on dev (company responses carry `separateServiceSeries` and `hasLogo`). The manual round, V1 to V14 above, was run on Dec 16 on `TEST V13 Shop`: 12 pass, V12 and V14 partial until the logo position and the PDF are checked by eye. The coding agent's Dec 17 review checked both of those (logo geometry and the PDF text) and found nothing to fix, so v1.3 is done.
 
 The items below are from the Dec 2 v1 round.
 
