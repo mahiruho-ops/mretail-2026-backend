@@ -17,10 +17,25 @@ export type Column = { key: string; header: string; kind: CellKind; width: numbe
 
 export type Kpi = { label: string; key: string; kind: "money" | "qty" | "int" };
 
+export type PaymentMode = "cash" | "upi" | "card" | "bank";
+
+export type PaymentBreakdown = {
+  byMode: Array<{ mode: PaymentMode; receiptCount: number; amount: number }>;
+  receiptsTotal: number;
+  creditAppliedCount: number;
+  creditAppliedAmount: number;
+  totalSettled: number;
+};
+
+export const paymentModeLabels: Record<PaymentMode, string> = { cash: "Cash", upi: "UPI", card: "Card", bank: "Bank" };
+export const PAYMENT_BREAKDOWN_TITLE = "Payments against these invoices";
+
 export type ReportDocument = {
   title: string;
   fileName: string;
   company: ReportCompany;
+  logo: Buffer | null;
+  paymentBreakdown: PaymentBreakdown | null;
   lines: string[];
   generatedAt: string;
   columns: Column[];

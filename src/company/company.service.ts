@@ -1,10 +1,25 @@
-import { BadRequestException, ConflictException, Injectable } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import type { PoolClient } from "pg";
 import { knownFields } from "../common/body";
+import { shopToday } from "../common/dates";
 import { assertGstinState, gstinValue } from "../common/gst";
+import { financialYear } from "../common/series";
 import { Database } from "../db/database";
+import { effective } from "../document-series/document-series.service";
+import { imageOf } from "./logo-image";
 import { MembershipService } from "./membership.service";
 
-const companyFields = ["legalName", "address", "stateCode", "stateName", "gstin", "phone", "retailTaxMode", "wholesaleTaxMode"];
+const companyFields = [
+  "legalName",
+  "address",
+  "stateCode",
+  "stateName",
+  "gstin",
+  "phone",
+  "retailTaxMode",
+  "wholesaleTaxMode",
+  "separateServiceSeries",
+];
 
 export type Company = {
   id: string;
@@ -17,8 +32,13 @@ export type Company = {
   phone: string;
   retailTaxMode: "inclusive" | "exclusive";
   wholesaleTaxMode: "inclusive" | "exclusive";
+  separateServiceSeries: boolean;
+  hasLogo: boolean;
+  logoUpdatedAt: string | null;
   updatedAt: string;
 };
+
+export type CompanyLogo = { data: Buffer; mime: string; etag: string };
 
 type CompanyRow = {
   id: string;
@@ -31,8 +51,18 @@ type CompanyRow = {
   phone: string;
   retail_tax_mode: "inclusive" | "exclusive";
   wholesale_tax_mode: "inclusive" | "exclusive";
+  separate_service_series: boolean;
+  logo_updated_at: Date | null;
   updated_at: Date;
 };
+
+const companySelect = `
+  SELECT c.id, c.legal_name, c.address, c.state_code, c.state_name, c.gstin, c.phone,
+    c.retail_tax_mode, c.wholesale_tax_mode, c.separate_service_series, c.updated_at,
+    lg.updated_at AS logo_updated_at, m.role
+  FROM company c
+  JOIN company_members m ON m.company_id = c.id
+  LEFT JOIN company_logos lg ON lg.company_id = c.id`;
 
 @Injectable()
 export class CompanyService {
@@ -42,27 +72,13 @@ export class CompanyService {
   ) {}
 
   async list(userId: string): Promise<Company[]> {
-    const result = await this.database.pool.query<CompanyRow>(
-      `SELECT c.*, m.role
-       FROM company c
-       JOIN company_members m ON m.company_id = c.id
-       WHERE m.user_id = $1
-       ORDER BY c.legal_name, c.id`,
-      [userId],
-    );
+    const result = await this.database.pool.query<CompanyRow>(`${companySelect} WHERE m.user_id = $1 ORDER BY c.legal_name, c.id`, [userId]);
     return result.rows.map(toCompany);
   }
 
   async get(userId: string, companyId: string): Promise<Company> {
     await this.membership.requireMember(userId, companyId);
-    const result = await this.database.pool.query<CompanyRow>(
-      `SELECT c.*, m.role
-       FROM company c
-       JOIN company_members m ON m.company_id = c.id
-       WHERE c.id = $1 AND m.user_id = $2`,
-      [companyId, userId],
-    );
-    return toCompany(result.rows[0]);
+    return this.read(userId, companyId);
   }
 
   async create(userId: string, body: unknown): Promise<Company> {
@@ -76,16 +92,17 @@ export class CompanyService {
     const phone = "phone" in input ? optionalText(input.phone, "phone") : "";
     const retailTaxMode = "retailTaxMode" in input ? taxMode(input.retailTaxMode, "retailTaxMode") : "inclusive";
     const wholesaleTaxMode = "wholesaleTaxMode" in input ? taxMode(input.wholesaleTaxMode, "wholesaleTaxMode") : "exclusive";
+    const separateServiceSeries = "separateServiceSeries" in input ? booleanField(input.separateServiceSeries, "separateServiceSeries") : false;
 
     const client = await this.database.pool.connect();
     try {
       await client.query("BEGIN");
       const inserted = await client.query<CompanyRow>(
         `INSERT INTO company (
-           legal_name, address, state_code, state_name, gstin, phone, retail_tax_mode, wholesale_tax_mode
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           legal_name, address, state_code, state_name, gstin, phone, retail_tax_mode, wholesale_tax_mode, separate_service_series
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING *`,
-        [legalName, address, code, stateName, gstin, phone, retailTaxMode, wholesaleTaxMode],
+        [legalName, address, code, stateName, gstin, phone, retailTaxMode, wholesaleTaxMode, separateServiceSeries],
       );
       const companyId = inserted.rows[0].id;
       await client.query(
@@ -104,7 +121,7 @@ export class CompanyService {
         [companyId],
       );
       await client.query("COMMIT");
-      return toCompany({ ...inserted.rows[0], role: "owner" });
+      return toCompany({ ...inserted.rows[0], logo_updated_at: null, role: "owner" });
     } catch (error) {
       await client.query("ROLLBACK");
       throw mapCompanyError(error);
@@ -131,31 +148,83 @@ export class CompanyService {
     if ("phone" in input) set("phone", optionalText(input.phone, "phone"));
     if ("retailTaxMode" in input) set("retail_tax_mode", taxMode(input.retailTaxMode, "retailTaxMode"));
     if ("wholesaleTaxMode" in input) set("wholesale_tax_mode", taxMode(input.wholesaleTaxMode, "wholesaleTaxMode"));
+    const separate = "separateServiceSeries" in input ? booleanField(input.separateServiceSeries, "separateServiceSeries") : null;
+    if (separate !== null) set("separate_service_series", separate);
     if (sets.length === 0) {
       throw new BadRequestException("No fields to update");
-    }
-    if ("gstin" in input || "stateCode" in input) {
-      const current = await this.database.pool.query<{ gstin: string; state_code: string }>(
-        "SELECT gstin, state_code FROM company WHERE id = $1",
-        [companyId],
-      );
-      assertGstinState(
-        "gstin" in input ? gstinValue(input.gstin) : current.rows[0].gstin.trim(),
-        "stateCode" in input ? stateCode(input.stateCode) : current.rows[0].state_code,
-      );
     }
 
     sets.push("updated_at = now()");
     values.push(companyId);
+    const client = await this.database.pool.connect();
     try {
-      const result = await this.database.pool.query<CompanyRow>(
-        `UPDATE company SET ${sets.join(", ")} WHERE id = $${values.length} RETURNING *`,
-        values,
+      await client.query("BEGIN");
+      const current = await client.query<{ gstin: string; state_code: string; separate_service_series: boolean }>(
+        "SELECT gstin, state_code, separate_service_series FROM company WHERE id = $1 FOR UPDATE",
+        [companyId],
       );
-      return toCompany({ ...result.rows[0], role: "owner" });
+      if ("gstin" in input || "stateCode" in input) {
+        assertGstinState(
+          "gstin" in input ? gstinValue(input.gstin) : current.rows[0].gstin.trim(),
+          "stateCode" in input ? stateCode(input.stateCode) : current.rows[0].state_code,
+        );
+      }
+      if (separate && !current.rows[0].separate_service_series) await assertServicePrefixFree(client, companyId);
+      await client.query(`UPDATE company SET ${sets.join(", ")} WHERE id = $${values.length}`, values);
+      await client.query("COMMIT");
     } catch (error) {
+      await client.query("ROLLBACK");
       throw mapCompanyError(error);
+    } finally {
+      client.release();
     }
+    return this.read(userId, companyId);
+  }
+
+  async saveLogo(userId: string, companyId: string, body: Buffer): Promise<Company> {
+    await this.membership.requireOwner(userId, companyId);
+    const image = imageOf(body);
+    await this.database.pool.query(
+      `INSERT INTO company_logos (company_id, data, mime) VALUES ($1, $2, $3)
+       ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, mime = EXCLUDED.mime, updated_at = now()`,
+      [companyId, body, image.mime],
+    );
+    return this.read(userId, companyId);
+  }
+
+  async deleteLogo(userId: string, companyId: string): Promise<Company> {
+    await this.membership.requireOwner(userId, companyId);
+    await this.database.pool.query("DELETE FROM company_logos WHERE company_id = $1", [companyId]);
+    return this.read(userId, companyId);
+  }
+
+  async logo(userId: string, companyId: string): Promise<CompanyLogo> {
+    await this.membership.requireMember(userId, companyId);
+    const result = await this.database.pool.query<{ data: Buffer; mime: string; version: string }>(
+      `SELECT data, mime, (extract(epoch FROM updated_at) * 1000000)::bigint::text AS version FROM company_logos WHERE company_id = $1`,
+      [companyId],
+    );
+    const row = result.rows[0];
+    if (!row) throw new NotFoundException("Company has no logo");
+    return { data: row.data, mime: row.mime, etag: `"${row.version}"` };
+  }
+
+  private async read(userId: string, companyId: string): Promise<Company> {
+    const result = await this.database.pool.query<CompanyRow>(`${companySelect} WHERE c.id = $1 AND m.user_id = $2`, [companyId, userId]);
+    return toCompany(result.rows[0]);
+  }
+}
+
+// Turning on the service series puts its prefix into use, so it must not already belong to another document type.
+async function assertServicePrefixFree(client: PoolClient, companyId: string): Promise<void> {
+  const fy = financialYear(shopToday());
+  const series = await effective(client, companyId, fy);
+  const service = series.find((item) => item.docType === "service_sale_invoice")!;
+  const clash = series.find((item) => item.docType !== "service_sale_invoice" && item.prefix === service.prefix);
+  if (clash) {
+    throw new ConflictException(
+      `prefix ${service.prefix} is already used by ${clash.docType} in ${fy}; change the service_sale_invoice prefix before turning on separateServiceSeries`,
+    );
   }
 }
 
@@ -171,6 +240,9 @@ function toCompany(row: CompanyRow): Company {
     phone: row.phone,
     retailTaxMode: row.retail_tax_mode,
     wholesaleTaxMode: row.wholesale_tax_mode,
+    separateServiceSeries: row.separate_service_series,
+    hasLogo: row.logo_updated_at !== null,
+    logoUpdatedAt: row.logo_updated_at?.toISOString() ?? null,
     updatedAt: row.updated_at.toISOString(),
   };
 }
@@ -205,6 +277,13 @@ function optionalText(value: unknown, field: string): string {
     throw new BadRequestException(`${field} must be a string`);
   }
   return value.trim();
+}
+
+function booleanField(value: unknown, field: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new BadRequestException(`${field} must be a boolean`);
+  }
+  return value;
 }
 
 function stateCode(value: unknown): string {

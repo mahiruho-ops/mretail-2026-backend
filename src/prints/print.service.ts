@@ -42,6 +42,8 @@ export type PrintDocument = {
     stateCode: string;
     stateName: string;
     phone: string;
+    hasLogo: boolean;
+    logoUpdatedAt: string | null;
   };
   party: {
     name: string;
@@ -101,6 +103,7 @@ type VoucherRow = {
   company_gstin: string | null;
   company_state_name: string;
   company_phone: string;
+  company_logo_updated_at: Date | null;
 };
 
 type HeaderRow = {
@@ -125,6 +128,7 @@ type HeaderRow = {
   company_gstin: string | null;
   company_state_name: string;
   company_phone: string;
+  company_logo_updated_at: Date | null;
   discount_amount: string;
   taxable_total: string;
   cgst_total: string;
@@ -151,7 +155,7 @@ export class PrintService {
          i.customer_name AS party_name, i.customer_gstin AS party_gstin, i.customer_address AS party_address,
          i.customer_state_code AS party_state_code, i.customer_state_name AS party_state_name,
          i.company_legal_name, i.company_address, i.company_state_code, i.company_gstin,
-         co.state_name AS company_state_name, co.phone AS company_phone,
+         co.state_name AS company_state_name, co.phone AS company_phone, (SELECT lg.updated_at FROM company_logos lg WHERE lg.company_id = co.id) AS company_logo_updated_at,
          i.discount_amount, i.taxable_total, i.cgst_total, i.sgst_total, i.igst_total, i.round_off, i.grand_total
        FROM sale_invoices i
        JOIN company co ON co.id = i.company_id
@@ -183,7 +187,7 @@ export class PrintService {
          n.customer_name AS party_name, n.customer_gstin AS party_gstin, n.customer_address AS party_address,
          n.customer_state_code AS party_state_code, n.customer_state_name AS party_state_name,
          n.company_legal_name, n.company_address, n.company_state_code, n.company_gstin,
-         co.state_name AS company_state_name, co.phone AS company_phone,
+         co.state_name AS company_state_name, co.phone AS company_phone, (SELECT lg.updated_at FROM company_logos lg WHERE lg.company_id = co.id) AS company_logo_updated_at,
          0::numeric AS discount_amount, n.taxable_total, n.cgst_total, n.sgst_total, n.igst_total, n.round_off, n.grand_total
        FROM credit_notes n
        JOIN sale_invoices i ON i.id = n.sale_invoice_id
@@ -217,7 +221,7 @@ export class PrintService {
          b.supplier_name AS party_name, b.supplier_gstin AS party_gstin, b.supplier_address AS party_address,
          b.supplier_state_code AS party_state_code, b.supplier_state_name AS party_state_name,
          b.company_legal_name, b.company_address, b.company_state_code, b.company_gstin,
-         co.state_name AS company_state_name, co.phone AS company_phone,
+         co.state_name AS company_state_name, co.phone AS company_phone, (SELECT lg.updated_at FROM company_logos lg WHERE lg.company_id = co.id) AS company_logo_updated_at,
          b.discount_amount, b.taxable_total, b.cgst_total, b.sgst_total, b.igst_total, b.round_off, b.grand_total
        FROM purchase_bills b
        JOIN company co ON co.id = b.company_id
@@ -248,7 +252,7 @@ export class PrintService {
          n.supplier_name AS party_name, n.supplier_gstin AS party_gstin, n.supplier_address AS party_address,
          n.supplier_state_code AS party_state_code, n.supplier_state_name AS party_state_name,
          n.company_legal_name, n.company_address, n.company_state_code, n.company_gstin,
-         co.state_name AS company_state_name, co.phone AS company_phone,
+         co.state_name AS company_state_name, co.phone AS company_phone, (SELECT lg.updated_at FROM company_logos lg WHERE lg.company_id = co.id) AS company_logo_updated_at,
          0::numeric AS discount_amount, n.taxable_total, n.cgst_total, n.sgst_total, n.igst_total, n.round_off, n.grand_total
        FROM debit_notes n
        JOIN purchase_bills b ON b.id = n.purchase_bill_id
@@ -283,7 +287,7 @@ export class PrintService {
          i.customer_name AS party_name, i.customer_gstin AS party_gstin, i.customer_address AS party_address,
          i.customer_state_code AS party_state_code, i.customer_state_name AS party_state_name,
          i.company_legal_name, i.company_address, i.company_state_code, i.company_gstin,
-         co.state_name AS company_state_name, co.phone AS company_phone
+         co.state_name AS company_state_name, co.phone AS company_phone, (SELECT lg.updated_at FROM company_logos lg WHERE lg.company_id = co.id) AS company_logo_updated_at
        FROM receipts r
        JOIN sale_invoices i ON i.id = r.sale_invoice_id
        JOIN company co ON co.id = r.company_id
@@ -304,7 +308,7 @@ export class PrintService {
          b.supplier_name AS party_name, b.supplier_gstin AS party_gstin, b.supplier_address AS party_address,
          b.supplier_state_code AS party_state_code, b.supplier_state_name AS party_state_name,
          b.company_legal_name, b.company_address, b.company_state_code, b.company_gstin,
-         co.state_name AS company_state_name, co.phone AS company_phone
+         co.state_name AS company_state_name, co.phone AS company_phone, (SELECT lg.updated_at FROM company_logos lg WHERE lg.company_id = co.id) AS company_logo_updated_at
        FROM payments p
        JOIN purchase_bills b ON b.id = p.purchase_bill_id
        JOIN company co ON co.id = p.company_id
@@ -386,6 +390,7 @@ type PartyColumns = Pick<
   | "company_gstin"
   | "company_state_name"
   | "company_phone"
+  | "company_logo_updated_at"
 >;
 
 function company(row: PartyColumns): PrintDocument["company"] {
@@ -396,6 +401,8 @@ function company(row: PartyColumns): PrintDocument["company"] {
     stateCode: (row.company_state_code ?? "").trim(),
     stateName: row.company_state_name,
     phone: row.company_phone,
+    hasLogo: row.company_logo_updated_at !== null,
+    logoUpdatedAt: row.company_logo_updated_at?.toISOString() ?? null,
   };
 }
 
