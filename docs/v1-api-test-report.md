@@ -1001,6 +1001,31 @@ Checked against the dev database after the round. Nothing to fix in the billing 
 - **Test data left on dev.** The tester's offers are still active: the 10% seasonal offer, `FLAT2500`, `FLAT500`, `TEN10`, `EXPIRED1`, `FUTURE1`, `FREE100`. The seasonal offer discounts every new quote, so deactivate them (`PATCH /admin/billing/offers/{id}` `{ "isActive": false }`). `TEST V14 None Shop 2` is paid up to 2029-12-21 from the stacked test payments; this is test data only.
 - **Product question.** Both offer kinds default to `maxPerCompany` 1, so a business gets a seasonal offer once, not on every renewal. Set `maxPerCompany` higher (up to 1000) on a seasonal offer if renewals should get it too.
 
+## v1.4.1 Admin console (Dec 22) — ready to test
+
+Setup: restart the API. Nothing to migrate. Optional: set `ADMIN_SIGNIN_URL` to the Auth UI URL if the console should offer a Sign in link. For that link to return to the console, the API host must be allowed as a redirect target in auth-services. That change is not part of this build.
+
+Open `/mretail/api/admin/console`. The main account is the platform admin. The second account is not.
+
+| # | Check | Expected | Result |
+|---|---|---|---|
+| A1 | Open `/mretail/api/admin/console` signed in as the main account (admin) | Console loads on Companies; header shows the email | Pass (Dec 22). Signed in as `gaurav.singh@mahiruho.com`. Console opened on Companies (`#companies`). Header shows the email and version 1.4.1. Health reports 1.4.1. |
+| A2 | Open it in a private window (not signed in) | "You are not signed in" with a Sign in link (if `ADMIN_SIGNIN_URL` set) or the reload hint; no data | Pass. `ADMIN_SIGNIN_URL` is empty. In a private window the user saw "You are not signed in" and the reload hint, with no data. Without a cookie, `GET /admin/billing/settings` returns 401. |
+| A3 | Open it as the second account (not admin) | "This account is not a platform admin"; no data | Pass. The user signed in as the second account and saw "This account is not a platform admin", with no data. |
+| A4 | Settings: change grace to 3, save; reload | Shows 3; set back to 0 | Pass. Grace set to 3, saved, reload shows 3, API readback 3. Set back to 0 and saved; API readback 0. |
+| A5 | Settings: Save with nothing changed | Save is disabled | Pass. Save is disabled on load and after a successful save. |
+| A6 | Offers: create coupon `ADMINUI10`, 10%, max ₹1,000, 1 use per business | Appears as `active`, used 0 / ∞ | Pass. Row: `Admin UI test 10`, Coupon, `ADMINUI10`, `10% max ₹1,000.00`, always, `0 / ∞`, per business 1, `active`. |
+| A7 | Offers: create the same code again | Red banner "A coupon with this code already exists" | Pass. Red banner "A coupon with this code already exists". Still one `ADMINUI10` offer. |
+| A8 | Offers: disable `ADMINUI10`, then disable the leftover test offers (`FLAT2500`, `FLAT500`, `TEN10`, `EXPIRED1`, `FUTURE1`, `FREE100`, the 10% seasonal) | All show `disabled` | Pass. All eight show `disabled` with an Enable button. `FREE100` and the seasonal offer asked for confirmation because they have redemptions. |
+| A9 | Offers: edit an offer with `redemptionCount > 0` | Code and discount fields locked with the explanation | Pass. Editing `FREE100`: code, discount type, percent and amount are disabled, with "This offer has been used, so its code and discount are locked. Disable it and create a new one to change them." |
+| A10 | Companies: search by part of a TEST shop name, then by owner email; filter Expired | Matching rows; paging text correct | Pass. Search `B5 Third`: `1–2 of 2` (Third Shop 1 and 2). Search `tanmoy.duke`: `1–3 of 3` (Tanmoy Shop 1, Tanmoy Shop 2, M4UN). Filter Expired: `1–1 of 1`, `TEST B5 Third Shop 2`. |
+| A11 | Companies: Activate a TEST shop, Paid ₹14,160, 30 days, reference "UTR UI1" | Success with an `MRB/...` invoice and PDF link; row ends-at moves 30 days | Pass. `TEST B5 Third Shop 1` (was `none`). Amount prefilled ₹14,160. Banner "Activated. Invoice MRB/2026-27/0005" with a PDF link. Row became `active`, ends 21 Jan 2027, 30 days, paid orders 1. |
+| A12 | Companies: Activate a TEST shop, Complimentary, 30 days | Success, no invoice | Pass. `TEST B4 Tanmoy Shop 2` (was `none`). Banner "Activated." with no invoice number. Row became `active`, 30 days. |
+| A13 | Companies: Cancel that TEST shop | "Cancelled N period(s)", status becomes expired or none, read-only | Partial. Cancel on `TEST B4 Tanmoy Shop 2` set the row to `none`, read only. The success text "Cancelled N period(s)" was not on the page when checked about a second later (the banner is set to disappear after 4 seconds, so this may be a timing miss). |
+| A14 | Orders: filter manual + paid, search "UTR UI1", open PDF | One row; PDF opens in a new tab and shows "Manual, ref UTR UI1" | Partial. Filter manual + paid and search `UTR UI1` shows `1–1 of 1`: `MRB/2026-27/0005`, `TEST B5 Third Shop 1`, manual, paid, ₹14,160.00, reference `UTR UI1`, PDF link. The PDF URL returns 200 `application/pdf`. The user opened the PDF and confirmed it shows "Manual, ref UTR UI1". Pass. |
+| A15 | Orders opened from a company's Actions → Orders | Only that company's orders; chip removable | Pass, with a note. Actions → Orders on `TEST B4 Tanmoy Shop 2` opened Orders with the chip "company: TEST B4 Tanmoy Shop 2". The earlier A14 filters (paid, manual, `UTR UI1`) were still set, so the list first showed `0–0 of 0`. After clearing those filters, the chip showed only that company's one order (`1–1 of 1`). Removing the chip showed `1–9 of 9`. |
+| A16 | Enter a bad GSTIN in settings | API message shown as is; nothing saved | Pass. GSTIN `19AAGCM1234K1Z0` (bad check character): red banner "gstin check character is wrong; check the GSTIN for typos". Saved GSTIN stayed `19AAGCM1234K1ZE`. |
+
 ## Client readiness (backend)
 
 Checked on Dec 2, 2026 against the API restarted at 3:42 PM. These map to the "Rate limits", "API" and "Done when" sections of `v1-steps.md`.
@@ -1032,7 +1057,9 @@ Updated Dec 18: v1.4 (paywall, trial, offers, Razorpay, GST invoices, admin JSON
 
 Run Dec 21 to 22 (B1 to B16): 15 pass (B1, B2, B3, B4, B5, B6, B7, B8, B9, B10, B11, B12, B13, B14, B15). Partial: B16 (request examples and response schemas are present on all billing and admin routes; response examples and the webhook body are missing). B14 passes (Dec 22: expired shop made by backdating a test trial; grace 3 and 0 checked; write during grace 201; write after grace 402). Setup done by the user: migration 011, `PLATFORM_ADMIN_USER_IDS`, `BILLING_ENFORCED=true`, and the second-account sign-in for tanmoy.
 
-Updated Dec 22: the coding agent's review (see "Review (coding agent, Dec 22)" under v1.4) found the dev data consistent and closed B16 by documenting the webhook body in Swagger. v1.4 is done; the e2e suite passes 106 of 106. Before the client ships: deactivate the test offers on dev, and turn on `BILLING_ENFORCED` in other environments only once the client handles 402 and the billing screens. Next is v1.4.1 (HTML admin console).
+Updated Dec 22: the coding agent's review (see "Review (coding agent, Dec 22)" under v1.4) found the dev data consistent and closed B16 by documenting the webhook body in Swagger. v1.4 is done; the e2e suite passes 106 of 106. Before the client ships: deactivate the test offers on dev, and turn on `BILLING_ENFORCED` in other environments only once the client handles 402 and the billing screens.
+
+Updated Dec 22: v1.4.1 admin console is built. The e2e suite passes 111 of 111. Run Dec 22 (A1 to A16): 15 pass (A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A14, A15, A16). Partial: A13 (cancel set the shop to none and read-only; the "Cancelled N period(s)" text was not seen). A2, A3 and the A14 PDF text were confirmed by the user.
 
 The items below are from the Dec 2 v1 round.
 

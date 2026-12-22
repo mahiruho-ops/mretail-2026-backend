@@ -18,6 +18,7 @@ export type AppEnv = {
   RAZORPAY_KEY_SECRET: string;
   RAZORPAY_WEBHOOK_SECRET: string;
   RAZORPAY_API_BASE: string;
+  ADMIN_SIGNIN_URL: string;
 };
 
 export function validateEnv(config: Record<string, unknown>): AppEnv {
@@ -95,6 +96,13 @@ export function validateEnv(config: Record<string, unknown>): AppEnv {
     throw new Error("RAZORPAY_API_BASE must be an http(s) URL");
   }
 
+  const adminSigninUrl = String(config.ADMIN_SIGNIN_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+  if (adminSigninUrl && !adminSigninUrl.startsWith("http://") && !adminSigninUrl.startsWith("https://")) {
+    throw new Error("ADMIN_SIGNIN_URL must be an http(s) URL");
+  }
+
   return {
     PORT: port,
     BASE_PATH: basePath,
@@ -115,6 +123,7 @@ export function validateEnv(config: Record<string, unknown>): AppEnv {
     RAZORPAY_KEY_SECRET: razorpayKeySecret,
     RAZORPAY_WEBHOOK_SECRET: String(config.RAZORPAY_WEBHOOK_SECRET ?? "").trim(),
     RAZORPAY_API_BASE: razorpayApiBase,
+    ADMIN_SIGNIN_URL: adminSigninUrl,
   };
 }
 

@@ -1,0 +1,46 @@
+:root {
+  color: #1c1c1c;
+  background: #f4f5f7;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+header, nav, main, #gate, #session { max-width: 1280px; margin: 0 auto; padding: 12px 16px; }
+header { display: flex; gap: 16px; align-items: baseline; background: #fff; border-bottom: 1px solid #d8dbe0; max-width: none; }
+h1 { font-size: 18px; margin: 0; }
+#who, #version { color: #555; }
+nav { display: flex; gap: 8px; }
+nav a { color: #1c4f8a; text-decoration: none; padding: 6px 10px; border-radius: 4px; }
+nav a.current { background: #1c4f8a; color: #fff; }
+main { background: #fff; border: 1px solid #d8dbe0; margin-bottom: 24px; }
+h2 { font-size: 16px; margin: 0 0 12px; }
+label { display: block; margin: 8px 0; }
+label span { display: block; color: #444; margin-bottom: 2px; }
+input, select, textarea, button { font: inherit; }
+input, select, textarea { width: 100%; max-width: 420px; padding: 4px 6px; }
+textarea { min-height: 64px; }
+button, .chip, a.button { cursor: pointer; }
+button { padding: 4px 10px; margin: 2px 4px 2px 0; }
+button:disabled { cursor: default; opacity: 0.6; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.banner { padding: 8px 10px; margin: 0 0 12px; border-radius: 4px; }
+.banner.error { background: #fde8e8; color: #8a1c1c; }
+.banner.ok { background: #e5f6ea; color: #1c6b32; }
+.note { background: #fff6d8; padding: 8px 10px; margin: 0 0 12px; }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 960px; }
+th, td { border-bottom: 1px solid #e4e6ea; text-align: left; padding: 6px 8px; vertical-align: top; }
+th { background: #f7f8fa; }
+.badge { display: inline-block; padding: 1px 6px; border-radius: 8px; font-size: 12px; }
+.badge.active, .badge.paid { background: #d9f2e1; }
+.badge.scheduled, .badge.trialing, .badge.created { background: #e4eefc; }
+.badge.expired, .badge.failed, .badge.cancelled { background: #fde8e8; }
+.badge.exhausted, .badge.refunded { background: #f3e6c8; }
+.badge.disabled, .badge.none { background: #e6e6e6; }
+.chips { display: flex; gap: 6px; margin-bottom: 8px; }
+.chip { border: 1px solid #c5c9d1; background: #fff; padding: 2px 8px; border-radius: 12px; }
+.chip.on { background: #1c4f8a; color: #fff; border-color: #1c4f8a; }
+.panel { background: #f7f8fa; padding: 10px; margin: 6px 0; }
+.muted { color: #666; }
+.help { color: #555; font-size: 12px; margin: 0 0 8px; }
+fieldset { border: 1px solid #d8dbe0; margin: 8px 0; padding: 8px; }

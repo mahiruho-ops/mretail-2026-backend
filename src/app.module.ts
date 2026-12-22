@@ -51,6 +51,7 @@ import { UnitsController } from "./units/units.controller";
 import { UnitsService } from "./units/units.service";
 import { AdminBillingController } from "./admin/admin-billing.controller";
 import { AdminBillingService } from "./admin/admin-billing.service";
+import { AdminConsoleController } from "./admin/admin-console.controller";
 import { PlatformAdminGuard } from "./admin/platform-admin.guard";
 import { BillingController, WebhookController } from "./billing/billing.controller";
 import { BillingService } from "./billing/billing.service";
@@ -89,6 +90,7 @@ import { SubscriptionGuard } from "./billing/subscription.guard";
     BillingController,
     WebhookController,
     AdminBillingController,
+    AdminConsoleController,
   ],
   providers: [
     Database,

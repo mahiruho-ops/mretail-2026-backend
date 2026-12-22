@@ -1271,8 +1271,12 @@ export function setupSwagger(app: INestApplication, basePath: string, accessCook
       ].join(" "),
     )
     .addCookieAuth(accessCookie, { type: "apiKey", in: "cookie", name: accessCookie }, "session")
+    .addTag("admin billing", `A browser console for these routes is at /${basePath}/api/admin/console.`)
     .build();
   const document = SwaggerModule.createDocument(app, config);
+  for (const path of Object.keys(document.paths)) {
+    if (path.includes("/admin/console")) delete document.paths[path];
+  }
   describe(document, prefix);
 
   SwaggerModule.setup(`${prefix}/docs`, app, document, {
