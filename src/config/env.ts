@@ -12,6 +12,12 @@ export type AppEnv = {
   RATE_LIMIT_ANON_PER_MINUTE: number;
   RATE_LIMIT_USER_PER_MINUTE: number;
   RATE_LIMIT_POST_PER_MINUTE: number;
+  BILLING_ENFORCED: boolean;
+  PLATFORM_ADMIN_USER_IDS: string[];
+  RAZORPAY_KEY_ID: string;
+  RAZORPAY_KEY_SECRET: string;
+  RAZORPAY_WEBHOOK_SECRET: string;
+  RAZORPAY_API_BASE: string;
 };
 
 export function validateEnv(config: Record<string, unknown>): AppEnv {
@@ -67,6 +73,28 @@ export function validateEnv(config: Record<string, unknown>): AppEnv {
     throw new Error("REDIS_URL must be a redis connection string");
   }
 
+  const adminIds = String(config.PLATFORM_ADMIN_USER_IDS ?? "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean);
+  for (const value of adminIds) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) {
+      throw new Error("PLATFORM_ADMIN_USER_IDS must be comma-separated Mahiruho user ids");
+    }
+  }
+
+  const razorpayKeyId = String(config.RAZORPAY_KEY_ID ?? "").trim();
+  const razorpayKeySecret = String(config.RAZORPAY_KEY_SECRET ?? "").trim();
+  if (Boolean(razorpayKeyId) !== Boolean(razorpayKeySecret)) {
+    throw new Error("RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be set together");
+  }
+  const razorpayApiBase = String(config.RAZORPAY_API_BASE ?? "https://api.razorpay.com/v1")
+    .trim()
+    .replace(/\/+$/, "");
+  if (!razorpayApiBase.startsWith("https://") && !razorpayApiBase.startsWith("http://")) {
+    throw new Error("RAZORPAY_API_BASE must be an http(s) URL");
+  }
+
   return {
     PORT: port,
     BASE_PATH: basePath,
@@ -81,6 +109,12 @@ export function validateEnv(config: Record<string, unknown>): AppEnv {
     RATE_LIMIT_ANON_PER_MINUTE: positiveInt(config.RATE_LIMIT_ANON_PER_MINUTE, 60, "RATE_LIMIT_ANON_PER_MINUTE"),
     RATE_LIMIT_USER_PER_MINUTE: positiveInt(config.RATE_LIMIT_USER_PER_MINUTE, 300, "RATE_LIMIT_USER_PER_MINUTE"),
     RATE_LIMIT_POST_PER_MINUTE: positiveInt(config.RATE_LIMIT_POST_PER_MINUTE, 30, "RATE_LIMIT_POST_PER_MINUTE"),
+    BILLING_ENFORCED: onOff(config.BILLING_ENFORCED, "BILLING_ENFORCED"),
+    PLATFORM_ADMIN_USER_IDS: adminIds,
+    RAZORPAY_KEY_ID: razorpayKeyId,
+    RAZORPAY_KEY_SECRET: razorpayKeySecret,
+    RAZORPAY_WEBHOOK_SECRET: String(config.RAZORPAY_WEBHOOK_SECRET ?? "").trim(),
+    RAZORPAY_API_BASE: razorpayApiBase,
   };
 }
 

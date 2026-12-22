@@ -8,7 +8,8 @@ import type { AppEnv } from "./config/env";
 import { setupSwagger } from "./swagger";
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // rawBody keeps the exact webhook bytes for the Razorpay signature check; JSON parsing is unchanged.
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
   const config = app.get(ConfigService<AppEnv, true>);
   const trustProxy = config.get("TRUST_PROXY", { infer: true });
   if (trustProxy > 0) {

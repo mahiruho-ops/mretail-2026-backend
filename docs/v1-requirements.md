@@ -69,6 +69,16 @@ Legal name, address, state, GSTIN. State compared with the customer state choose
 - The same user can create another shop. Each request names the shop, and the user must be a member of it.
 - v1 writes one role, `owner`. Joining someone else's shop, and any other role, come later. The membership row already stores the role.
 
+## Subscription (v1.4)
+
+Each business pays for itself: ₹12,000 plus 18% GST a year, paid in advance, renewed by hand. A renewal adds a year after the current end, so no days are lost.
+
+- A user's first business gets a free trial while trials are on (default 14 days). Later businesses start without one and must be paid for. Businesses that existed before v1.4 got 14 days from rollout.
+- Without a running subscription (after any grace period) a business is read-only. Viewing, prints, reports and exports still work. Creating or changing records gives 402 `SUBSCRIPTION_REQUIRED`. Company details and billing stay open, so the owner can fix the GSTIN and pay. This only applies when the server has `BILLING_ENFORCED=true`.
+- Seasonal offers apply by themselves in their window. Coupons are typed in. A coupon either stacks after the seasonal offer or competes with it, and the bigger saving wins. Coupons can be limited overall, per business, and to the first purchase.
+- Payment is by Razorpay Checkout, or recorded by the platform admin for an offline payment. Every paid order gets a GST tax invoice from Mahiruho (`MRB/FY/0001`, SAC 998314): CGST and SGST when the business is in the seller's state, otherwise IGST. A free order (a 100% coupon or an admin comp) has no invoice.
+- Platform admins are listed by Mahiruho user id. They set the trial, grace period and seller GST details, manage offers, activate or cancel a business by hand, and see all orders.
+
 ## Authentication
 
 Mahiruho centralized auth (MCS). This app does not collect passwords and does not run its own login.
@@ -172,4 +182,4 @@ Added in v1.2 (`docs/v1.2-reports-api-plan.md`). All are read-only and count pos
 
 ## Outside v1
 
-E-invoice, e-way bill, cess, serial numbers, multi-warehouse, joining a company, roles other than owner, accounts ledger, purchase of services, cash refund, barcode, local passwords.
+Auto-renewal of the subscription, GST credit notes for subscription refunds, E-invoice, e-way bill, cess, serial numbers, multi-warehouse, joining a company, roles other than owner, accounts ledger, purchase of services, cash refund, barcode, local passwords.

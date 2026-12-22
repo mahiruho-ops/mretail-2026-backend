@@ -6,6 +6,7 @@ export const API_URL = need("API_URL");
 export const LIMITED_API_URL = need("LIMITED_API_URL");
 export const FAKE_AUTH_URL = need("FAKE_AUTH_URL");
 export const ACCESS_COOKIE = need("AUTH_ACCESS_COOKIE");
+export const ADMIN_USER_ID = need("ADMIN_USER_ID");
 export const DAY = "2026-11-30";
 
 export type Res = { status: number; body: any; headers: Headers };
@@ -76,7 +77,12 @@ export type Shop = {
   path: string;
 };
 
-export async function createShop(user: Client, stateCode = "27", extra: Record<string, unknown> = {}): Promise<Shop> {
+export function adminUser(): Client {
+  return newUser(API_URL, ADMIN_USER_ID);
+}
+
+// Every shop is given a free subscription so tests can write to it; pass subscribe false to test billing itself.
+export async function createShop(user: Client, stateCode = "27", extra: Record<string, unknown> = {}, subscribe = true): Promise<Shop> {
   const company = expectStatus(
     await user.post("/companies", {
       legalName: `Test Shop ${randomUUID().slice(0, 6)}`,
@@ -88,6 +94,9 @@ export async function createShop(user: Client, stateCode = "27", extra: Record<s
     }),
     201,
   );
+  if (subscribe) {
+    expectStatus(await adminUser().post(`/admin/billing/companies/${company.id}/activate`, { waivePayment: true, note: "e2e" }), 200);
+  }
   const path = `/companies/${company.id}`;
   const units = expectStatus(await user.get(`${path}/units`), 200) as Array<{ id: string; name: string }>;
   const customers = expectStatus(await user.get(`${path}/customers?isCash=true`), 200);

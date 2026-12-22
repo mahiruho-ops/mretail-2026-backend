@@ -127,6 +127,45 @@ const bodies: Record<string, unknown> = {
     ],
   },
   "PATCH /companies/{companyId}/credit-notes/{id}": { lines: [{ saleLineId: ID, qty: 1 }] },
+  "POST /companies/{companyId}/billing/quote": { couponCode: "DIWALI20" },
+  "POST /companies/{companyId}/billing/checkout": { couponCode: "DIWALI20" },
+  "POST /companies/{companyId}/billing/verify": {
+    orderId: ID,
+    razorpayOrderId: "order_Nx1",
+    razorpayPaymentId: "pay_Nx1",
+    razorpaySignature: "hex HMAC from Razorpay Checkout",
+  },
+  "PATCH /admin/billing/settings": {
+    trialEnabled: true,
+    trialDays: 14,
+    gracePeriodDays: 0,
+    sellerGstin: "19ABCDE1234F1Z5",
+    sellerStateCode: "19",
+    sellerStateName: "West Bengal",
+    sellerAddress: "1 Park Street, Kolkata 700016",
+  },
+  "POST /admin/billing/offers": {
+    kind: "coupon",
+    name: "Diwali 20%",
+    code: "DIWALI20",
+    discountType: "percent",
+    discountPercent: 20,
+    maxDiscountPaise: 300000,
+    startsAt: "2026-10-15T00:00:00+05:30",
+    endsAt: "2026-11-15T00:00:00+05:30",
+    maxRedemptions: 500,
+    maxPerCompany: 1,
+    firstPurchaseOnly: false,
+    stackableWithSeasonal: false,
+  },
+  "PATCH /admin/billing/offers/{offerId}": { isActive: false },
+  "POST /admin/billing/companies/{companyId}/activate": { amountPaidPaise: 1416000, manualReference: "UTR 412345678901", note: "NEFT received" },
+  "POST /admin/billing/companies/{companyId}/cancel": { note: "Refunded on request" },
+  "POST /webhooks/razorpay": {
+    entity: "event",
+    event: "payment.captured",
+    payload: { payment: { entity: { id: "pay_Nx1", order_id: "order_Nx1", amount: 1416000, currency: "INR", status: "captured" } } },
+  },
 };
 
 type Schema = Record<string, unknown>;
@@ -353,6 +392,32 @@ const creditNote = object({ saleInvoiceId: id("posted sale invoice"), docDate: d
   "docDate",
 ]);
 
+const billingQuoteIn = object({
+  couponCode: text("optional; spaces and case are ignored"),
+  planId: id("optional; default the default plan"),
+});
+const offerIn = object(
+  {
+    kind: choice(["seasonal", "coupon"], "seasonal applies by itself in its window (no code); coupon needs code"),
+    name: text(),
+    code: text("coupons only: 3 to 32 letters, digits, hyphens or underscores, saved in capitals"),
+    description: text(),
+    discountType: choice(["percent", "flat"]),
+    discountPercent: { type: "number", minimum: 0, exclusiveMinimum: true, maximum: 100, description: "percent only, up to 2 decimals" },
+    discountAmountPaise: { type: "integer", minimum: 1, description: "flat only" },
+    maxDiscountPaise: nullable({ type: "integer", minimum: 1, description: "percent only: cap on the discount" }),
+    planId: nullable(id("only for this plan; null for every plan")),
+    startsAt: nullable(text("date and time with offset, e.g. 2026-10-15T00:00:00+05:30; null starts now")),
+    endsAt: nullable(text("date and time with offset; null never ends")),
+    maxRedemptions: nullable({ type: "integer", minimum: 1, description: "across all businesses; null for no limit" }),
+    maxPerCompany: { type: "integer", minimum: 1, default: 1 },
+    firstPurchaseOnly: { ...flag("only for a business with no earlier paid or coupon purchase; admin comps do not count"), default: false },
+    stackableWithSeasonal: { ...flag("true: applies after the seasonal discount. false: the bigger of the two applies"), default: false },
+    isActive: { type: "boolean", default: true },
+  },
+  ["kind", "name", "discountType"],
+);
+
 const schemas: Record<string, Schema> = {
   "POST /companies": company,
   "PATCH /companies/{companyId}": partial(company, "Send only the fields to change. gstin and stateCode must still match after the change."),
@@ -391,6 +456,53 @@ const schemas: Record<string, Schema> = {
   "PATCH /companies/{companyId}/receipts/{id}": partial(receipt, `${docLock} ${detailsRule}`, ["saleInvoiceId"]),
   "POST /companies/{companyId}/credit-notes": creditNote,
   "PATCH /companies/{companyId}/credit-notes/{id}": partial(creditNote, `${docLock} lines replaces all lines.`, ["saleInvoiceId"]),
+  "POST /companies/{companyId}/billing/quote": billingQuoteIn,
+  "POST /companies/{companyId}/billing/checkout": billingQuoteIn,
+  "POST /companies/{companyId}/billing/verify": object(
+    {
+      orderId: id("orderId from checkout"),
+      razorpayOrderId: text("razorpay_order_id from the Checkout success handler"),
+      razorpayPaymentId: text("razorpay_payment_id from the Checkout success handler"),
+      razorpaySignature: text("razorpay_signature from the Checkout success handler"),
+    },
+    ["orderId", "razorpayOrderId", "razorpayPaymentId", "razorpaySignature"],
+  ),
+  "PATCH /admin/billing/settings": {
+    ...object({
+      trialEnabled: flag("a new user's first company gets a trial while this is on"),
+      trialDays: { type: "integer", minimum: 1, maximum: 365 },
+      gracePeriodDays: { type: "integer", minimum: 0, maximum: 90, description: "days a business stays writable after its subscription ends" },
+      sacCode: text("6 digits, default 998314"),
+      sellerLegalName: text(),
+      sellerGstin: text("the platform's GSTIN; its state code must match sellerStateCode. Empty clears it"),
+      sellerStateCode: stateCode,
+      sellerStateName: text(),
+      sellerAddress: text(),
+    }),
+    description: "Send only the fields to change. Paid checkout and paid manual activation are refused until sellerGstin and sellerAddress are set.",
+  },
+  "POST /admin/billing/offers": offerIn,
+  "PATCH /admin/billing/offers/{offerId}": partial(
+    offerIn,
+    "Send only the fields to change. kind cannot change. Once redeemed, code, discountType, discountPercent and discountAmountPaise cannot change either: deactivate it and create a new offer.",
+  ),
+  "POST /admin/billing/companies/{companyId}/activate": object({
+    amountPaidPaise: { type: "integer", minimum: 1, description: "GST-inclusive amount the shop paid offline; split into taxable value and GST and given an MRB invoice" },
+    waivePayment: flag("true for a complimentary period: no amount, no invoice"),
+    durationDays: { type: "integer", minimum: 1, maximum: 3660, description: "default the plan period (1 year)" },
+    manualReference: text("UTR, cheque or other reference, printed on the invoice"),
+    note: text(),
+  }),
+  "POST /admin/billing/companies/{companyId}/cancel": object({ note: text() }),
+  "POST /webhooks/razorpay": {
+    type: "object",
+    description:
+      "Razorpay's event as sent, signed in the X-Razorpay-Signature header. Read: event; payload.payment.entity (id, order_id, amount, currency, error_description); payload.order.entity.id; payload.refund.entity (id, payment_id, amount). Other fields are ignored. Try-it-out cannot sign, so it gets 400.",
+    properties: {
+      event: choice(["payment.captured", "order.paid", "payment.failed", "refund.processed"], "other events are acknowledged and ignored"),
+      payload: { type: "object" },
+    },
+  },
 };
 
 const out = (properties: Record<string, Schema>): Schema => ({ type: "object", properties });
@@ -583,6 +695,19 @@ const logoFields = {
   logoUpdatedAt: nullable(text("when the logo last changed; add it to the logo URL (?v=...) so a new logo is not served from cache")),
 };
 const printCompany = out({ legalName: str, gstin: str, address: str, stateCode: str, stateName: str, phone: str, ...logoFields });
+const companyBilling = {
+  ...out({
+    status: choice(["trialing", "active", "expired", "none"], "none: never subscribed or cancelled. active once any paid or granted period is running, even during a trial"),
+    planCode: optStr,
+    planName: optStr,
+    startsAt: nullable(text("start of the period running now")),
+    endsAt: nullable(text("when access ends, after any renewals already paid")),
+    daysRemaining: { type: "integer", description: "0 when ended; at least 1 while running" },
+    inGracePeriod: flag("ended, but still writable for the grace period"),
+    readOnly: flag("true: writes to this business get 402 SUBSCRIPTION_REQUIRED (when billing is enforced)"),
+  }),
+  description: "Subscription state of the business",
+};
 const companyOut = out({
   id: str,
   role: str,
@@ -597,6 +722,7 @@ const companyOut = out({
   separateServiceSeries: bool,
   ...logoFields,
   updatedAt: str,
+  billing: companyBilling,
 });
 const printOut = out({
   kind: choice(["sale_invoice", "credit_note", "purchase_bill", "debit_note"]),
@@ -683,6 +809,174 @@ for (const key of [
 ]) {
   responses[key] = companyOut;
 }
+
+const party4 = out({ legalName: str, gstin: str, stateCode: str, stateName: str, address: str });
+const orderOut = out({
+  id: str,
+  companyId: str,
+  status: choice(["created", "paid", "failed", "refunded", "cancelled"], "failed only when the gateway would not create the order; a declined payment leaves it created and payable"),
+  paymentMethod: choice(["razorpay", "manual", "free_coupon"]),
+  planId: str,
+  planCode: str,
+  planName: str,
+  currency: choice(["INR"]),
+  baseAmountPaise: num,
+  seasonalOfferId: optStr,
+  seasonalOfferName: optStr,
+  seasonalDiscountPaise: num,
+  couponOfferId: optStr,
+  couponCode: optStr,
+  couponDiscountPaise: num,
+  taxableAmountPaise: num,
+  taxPercent: num,
+  supplyType: choice(["intra", "inter"]),
+  cgstPaise: num,
+  sgstPaise: num,
+  igstPaise: num,
+  totalAmountPaise: num,
+  durationDays: nullable({ type: "integer", description: "set on a manual activation with custom days" }),
+  invoiceNo: nullable(text("MRB/2026-27/0001; null for a free (0 rupee) order")),
+  invoiceDate: optStr,
+  periodStartsAt: optStr,
+  periodEndsAt: optStr,
+  buyer: party4,
+  seller: party4,
+  sacCode: str,
+  razorpayOrderId: optStr,
+  razorpayPaymentId: optStr,
+  manualReference: str,
+  note: str,
+  paidAt: optStr,
+  createdAt: str,
+});
+const appliedOffer = nullable(
+  out({ id: str, kind: str, name: str, code: optStr, discountType: str, discountPercent: optNum, discountAmountPaise: optNum, maxDiscountPaise: optNum }),
+);
+const quoteOut = out({
+  planId: str,
+  planCode: str,
+  planName: str,
+  planPriceId: str,
+  intervalUnit: choice(["day", "month", "year"]),
+  intervalCount: num,
+  baseAmountPaise: num,
+  seasonalOffer: appliedOffer,
+  seasonalDiscountPaise: num,
+  couponOffer: { ...appliedOffer, description: "null when no code was sent, or when a non-stackable coupon saves less than the seasonal offer (see notice)" },
+  couponDiscountPaise: num,
+  taxableAmountPaise: num,
+  taxPercent: num,
+  supplyType: choice(["intra", "inter"], "intra when the business is in the platform's state: CGST + SGST; otherwise IGST"),
+  cgstPaise: num,
+  sgstPaise: num,
+  igstPaise: num,
+  totalTaxPaise: num,
+  totalAmountPaise: num,
+  notice: optStr,
+  amounts: {
+    ...out(Object.fromEntries(["base", "seasonalDiscount", "couponDiscount", "taxable", "cgst", "sgst", "igst", "totalTax", "total"].map((key) => [key, num]))),
+    description: "the same amounts in rupees, for display",
+  },
+});
+const offerOut = out({
+  id: str,
+  kind: choice(["seasonal", "coupon"]),
+  name: str,
+  code: optStr,
+  description: str,
+  discountType: choice(["percent", "flat"]),
+  discountPercent: optNum,
+  discountAmountPaise: optNum,
+  maxDiscountPaise: optNum,
+  planId: optStr,
+  startsAt: optStr,
+  endsAt: optStr,
+  maxRedemptions: optNum,
+  maxPerCompany: num,
+  firstPurchaseOnly: bool,
+  stackableWithSeasonal: bool,
+  isActive: bool,
+  redemptionCount: num,
+  lifecycleStatus: choice(["active", "scheduled", "expired", "exhausted", "disabled"]),
+  createdAt: str,
+  updatedAt: str,
+});
+const settingsOut = out({
+  trialEnabled: bool,
+  trialDays: num,
+  gracePeriodDays: num,
+  sacCode: str,
+  sellerLegalName: str,
+  sellerGstin: str,
+  sellerStateCode: str,
+  sellerStateName: str,
+  sellerAddress: str,
+  updatedAt: str,
+  defaultPlan: out({ planId: str, planCode: str, planName: str, planDescription: str, priceId: str, amountPaise: num, intervalUnit: str, intervalCount: num, taxPercent: num }),
+});
+const orderAndBilling = out({ order: orderOut, billing: companyBilling });
+responses["GET /companies/{companyId}/billing/status"] = out({
+  billing: companyBilling,
+  plan: out({ id: str, code: str, name: str, description: str, amountPaise: num, taxPercent: num, intervalUnit: str, intervalCount: num }),
+  quote: { ...quoteOut, description: "price today with any seasonal offer and no coupon" },
+  onlinePaymentEnabled: flag("false when Razorpay keys or the platform's seller GST details are not set"),
+  orders: { ...list(orderOut), description: "latest 20 orders" },
+});
+responses["POST /companies/{companyId}/billing/quote"] = quoteOut;
+responses["POST /companies/{companyId}/billing/checkout"] = {
+  oneOf: [
+    out({ mode: choice(["free_activated"]), order: orderOut, billing: companyBilling }),
+    out({
+      mode: choice(["razorpay"]),
+      orderId: str,
+      razorpayOrderId: str,
+      keyId: str,
+      amountPaise: num,
+      currency: choice(["INR"]),
+      prefill: out({ name: str, email: str, contact: str }),
+      companyName: str,
+      description: str,
+    }),
+  ],
+};
+responses["POST /companies/{companyId}/billing/verify"] = orderAndBilling;
+responses["POST /webhooks/razorpay"] = out({ received: bool, duplicate: bool });
+responses["GET /admin/billing/settings"] = settingsOut;
+responses["PATCH /admin/billing/settings"] = settingsOut;
+responses["GET /admin/billing/offers"] = list(offerOut);
+responses["POST /admin/billing/offers"] = offerOut;
+responses["PATCH /admin/billing/offers/{offerId}"] = offerOut;
+responses["GET /admin/billing/companies"] = page(
+  out({
+    id: str,
+    legalName: str,
+    gstin: str,
+    stateCode: str,
+    owner: nullable(out({ id: str, email: str, fullName: str })),
+    paidOrders: num,
+    billing: companyBilling,
+  }),
+);
+responses["POST /admin/billing/companies/{companyId}/activate"] = orderAndBilling;
+responses["POST /admin/billing/companies/{companyId}/cancel"] = out({ cancelled: { type: "integer", description: "periods cancelled" }, billing: companyBilling });
+responses["GET /admin/billing/orders"] = page(orderOut);
+
+const notes: Record<string, string> = {
+  "GET /companies/{companyId}/billing/status": "Any member. Works while the business is read-only.",
+  "POST /companies/{companyId}/billing/quote": "Owner only. Prices the plan with the best seasonal offer and an optional coupon. A bad coupon gives 400 with the reason.",
+  "POST /companies/{companyId}/billing/checkout":
+    "Owner only. A 0 rupee total (100% coupon) activates at once: mode free_activated, no invoice. Otherwise creates a Razorpay order: open Razorpay Checkout with keyId, razorpayOrderId and amountPaise, then send the success handler's fields to verify. 503 when Razorpay is not configured; 400 until the platform's seller GST details are set.",
+  "POST /companies/{companyId}/billing/verify":
+    "Owner only. Checks the Checkout signature and activates; a new period starts when the current one ends. Safe to repeat, and safe if the webhook got there first.",
+  "GET /companies/{companyId}/billing/orders/{orderId}/invoice.pdf": "Any member. The GST tax invoice of a paid order; 404 for a free order, which has no invoice.",
+  "POST /webhooks/razorpay":
+    "Called by Razorpay, not the client. Needs the X-Razorpay-Signature of the raw body. Handles payment.captured and order.paid (activate when the amount matches), payment.failed (noted; the order stays payable) and refund.processed (order marked refunded; the period is left alone). Repeated event ids are ignored.",
+  "PATCH /admin/billing/settings": "Platform admin only.",
+  "POST /admin/billing/companies/{companyId}/activate":
+    "Platform admin only. Send amountPaidPaise (GST-inclusive, gets an MRB invoice) or waivePayment true (complimentary, no invoice). The period starts when the current one ends.",
+  "POST /admin/billing/companies/{companyId}/cancel": "Platform admin only. Cancels the running period and any renewals after it; the business is read-only at once.",
+  "GET /admin/billing/orders/{orderId}/invoice.pdf": "Platform admin only. The GST tax invoice of any paid order.",
+};
 
 const reportOut = (report: string, filters: Record<string, Schema>, summary: Record<string, Schema>, row: Record<string, Schema>): Schema =>
   out({
@@ -915,6 +1209,18 @@ const queries: Record<string, Query[]> = {
   ],
   "/companies/{companyId}/document-series": [{ name: "fy", description: "financial year like 2026-27; default the current one" }],
   "/companies/{companyId}/supplier-balances": [search, { name: "nonZero", description: "true to hide settled parties", type: "boolean" }, ...paging],
+  "/admin/billing/companies": [
+    { name: "q", description: "business name, GSTIN, or owner email" },
+    { name: "status", description: "all (default), trialing, active, expired, or none" },
+    ...paging,
+  ],
+  "/admin/billing/orders": [
+    { name: "status", description: "created, paid, failed, refunded, or cancelled" },
+    { name: "paymentMethod", description: "razorpay, manual, or free_coupon" },
+    { name: "companyId", description: "company id" },
+    { name: "q", description: "invoice number, buyer name or GSTIN, Razorpay order or payment id, or manual reference" },
+    ...paging,
+  ],
 };
 
 const reportPeriod: Query[] = [
@@ -989,7 +1295,9 @@ function describe(document: OpenAPIObject, prefix: string): void {
       for (const query of method === "get" ? (queries[route] ?? []) : []) {
         operation.parameters.push({ name: query.name, in: "query", required: false, description: query.description, schema: { type: query.type ?? "string" } });
       }
-      if (route === "/health") {
+      const note = notes[`${method.toUpperCase()} ${route}`];
+      if (note) operation.description = note;
+      if (route === "/health" || route === "/webhooks/razorpay") {
         operation.security = [];
       } else {
         operation.security = [{ session: [] }];
@@ -1024,6 +1332,11 @@ function describe(document: OpenAPIObject, prefix: string): void {
         operation.description = exportFile;
         const binary = { schema: { type: "string", format: "binary" } };
         operation.responses = { 200: { description: "The report file", content: { [fileTypes.xlsx]: binary, [fileTypes.pdf]: binary } } };
+      } else if (route.endsWith("/invoice.pdf")) {
+        operation.responses = {
+          200: { description: "The invoice, as an attachment mRetail-Invoice-MRB-2026-27-0001.pdf", content: { [fileTypes.pdf]: { schema: { type: "string", format: "binary" } } } },
+          404: { description: "Invoice not found" },
+        };
       } else if (response) {
         const code = Object.keys(operation.responses ?? {}).find((status) => status.startsWith("2")) ?? (method === "post" ? "201" : "200");
         operation.responses = { ...operation.responses, [code]: { description: "OK", content: { "application/json": { schema: response } } } };
@@ -1036,6 +1349,8 @@ function tagOf(route: string): string {
   const parts = route.split("/").filter(Boolean);
   if (parts[0] === "companies" && parts.length >= 3) return parts[2] === "logo" ? "companies" : parts[2];
   if (parts[0] === "companies") return "companies";
+  if (parts[0] === "admin") return "admin billing";
+  if (parts[0] === "webhooks") return "webhooks";
   return "session";
 }
 
