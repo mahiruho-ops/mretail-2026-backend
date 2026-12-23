@@ -405,8 +405,9 @@
 
   function renderCompanies(page) {
     const root = document.getElementById("tab-companies");
+    const refocus = typingIn("company-search");
     root.replaceChildren(el("h2", null, "Companies"));
-    const search = el("input", { type: "search", value: companyQuery, placeholder: "Name, GSTIN or owner email" });
+    const search = el("input", { type: "search", id: "company-search", value: companyQuery, placeholder: "Name, GSTIN or owner email" });
     search.addEventListener("input", function () {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(function () {
@@ -425,6 +426,7 @@
       loadCompanies();
     });
     root.append(el("div", { class: "row" }, search, status));
+    refocus(search);
     const table = el("table");
     table.append(el("thead", null, el("tr", null, ["Business", "GSTIN", "State", "Owner", "Status", "Plan", "Ends", "Paid orders", ""].map(function (title) { return el("th", null, title); }))));
     const body = el("tbody");
@@ -455,7 +457,7 @@
             null,
             el("button", { type: "button", onclick: function () { openCompany = openCompany === company.id ? null : company.id; renderCompanies(page); } }, "Activate"),
             el("button", { type: "button", onclick: function () { cancelCompany(company); } }, "Cancel"),
-            el("button", { type: "button", onclick: function () { orderCompany = { id: company.id, name: company.legalName }; orderOffset = 0; location.hash = "#orders"; } }, "Orders"),
+            el("button", { type: "button", onclick: function () { orderCompany = { id: company.id, name: company.legalName }; orderStatus = ""; orderMethod = ""; orderQuery = ""; orderOffset = 0; location.hash = "#orders"; } }, "Orders"),
           ),
         ),
       );
@@ -527,7 +529,8 @@
   }
 
   async function cancelCompany(company) {
-    const note = prompt("Optional note for cancelling " + company.legalName) || "";
+    const note = prompt("Optional note for cancelling " + company.legalName, "");
+    if (note === null) return;
     if (!confirm("Cancel all current periods for " + company.legalName + "? It becomes read-only now.")) return;
     try {
       const result = await api("POST", "/admin/billing/companies/" + company.id + "/cancel", note.trim() ? { note: note.trim() } : {});
@@ -555,12 +558,13 @@
 
   function renderOrders(page) {
     const root = document.getElementById("tab-orders");
+    const refocus = typingIn("order-search");
     root.replaceChildren(el("h2", null, "Orders"));
     const status = selectOf(["", "created", "paid", "failed", "refunded", "cancelled"], orderStatus, "Any status");
     status.addEventListener("change", function () { orderStatus = status.value; orderOffset = 0; loadOrders(); });
     const method = selectOf(["", "razorpay", "manual", "free_coupon"], orderMethod, "Any method");
     method.addEventListener("change", function () { orderMethod = method.value; orderOffset = 0; loadOrders(); });
-    const search = el("input", { type: "search", value: orderQuery, placeholder: "Invoice, buyer, Razorpay id or reference" });
+    const search = el("input", { type: "search", id: "order-search", value: orderQuery, placeholder: "Invoice, buyer, Razorpay id or reference" });
     search.addEventListener("input", function () {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(function () {
@@ -570,6 +574,7 @@
       }, 300);
     });
     root.append(el("div", { class: "row" }, status, method, search));
+    refocus(search);
     if (orderCompany) {
       root.append(
         el("button", { type: "button", class: "chip on", onclick: function () { orderCompany = null; orderOffset = 0; loadOrders(); } }, "company: " + orderCompany.name + " ×"),
@@ -748,9 +753,16 @@
     return el("p", { class: "banner error" }, error.message || "Request failed");
   }
   function flash(root, text) {
-    const note = el("p", { class: "banner ok" }, text);
-    root.prepend(note);
-    setTimeout(function () { note.remove(); }, 4000);
+    root.prepend(el("p", { class: "banner ok" }, text));
+  }
+  function typingIn(id) {
+    const old = document.getElementById(id);
+    const caret = old && document.activeElement === old ? old.selectionStart : null;
+    return function (input) {
+      if (caret === null) return;
+      input.focus();
+      input.setSelectionRange(caret, caret);
+    };
   }
   function meta(name) {
     const node = document.querySelector('meta[name="' + name + '"]');
