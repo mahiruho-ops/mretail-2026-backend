@@ -49,6 +49,15 @@ import { StockController } from "./stock/stock.controller";
 import { StockService } from "./stock/stock.service";
 import { UnitsController } from "./units/units.controller";
 import { UnitsService } from "./units/units.service";
+import { AdminBillingController } from "./admin/admin-billing.controller";
+import { AdminBillingService } from "./admin/admin-billing.service";
+import { AdminConsoleController } from "./admin/admin-console.controller";
+import { PlatformAdminGuard } from "./admin/platform-admin.guard";
+import { BillingController, WebhookController } from "./billing/billing.controller";
+import { BillingService } from "./billing/billing.service";
+import { PublicPricingController } from "./billing/public-pricing.controller";
+import { RazorpayClient } from "./billing/razorpay.client";
+import { SubscriptionGuard } from "./billing/subscription.guard";
 
 @Module({
   imports: [
@@ -79,6 +88,11 @@ import { UnitsService } from "./units/units.service";
     BalanceController,
     PrintController,
     ReportsController,
+    BillingController,
+    WebhookController,
+    AdminBillingController,
+    AdminConsoleController,
+    PublicPricingController,
   ],
   providers: [
     Database,
@@ -106,8 +120,13 @@ import { UnitsService } from "./units/units.service";
     BalanceService,
     PrintService,
     ReportsService,
+    RazorpayClient,
+    BillingService,
+    AdminBillingService,
+    PlatformAdminGuard,
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: RateLimitGuard },
+    { provide: APP_GUARD, useClass: SubscriptionGuard },
   ],
 })
 export class AppModule {}

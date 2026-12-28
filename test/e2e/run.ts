@@ -7,6 +7,12 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import pg from "pg";
 import { REFRESH_COOKIE, startFakeAuth } from "./fake-auth.ts";
+import { startFakeRazorpay } from "./fake-razorpay.ts";
+
+const ADMIN_USER_ID = "0000ad00-0000-4000-8000-000000000001";
+const RAZORPAY_KEY_ID = "rzp_test_e2e";
+const RAZORPAY_KEY_SECRET = "e2e-key-secret";
+const RAZORPAY_WEBHOOK_SECRET = "e2e-webhook-secret";
 
 const root = process.cwd();
 const outDir = join(root, "dist-test");
@@ -51,6 +57,7 @@ async function main(): Promise<number> {
   await flushRedis(`${redisBase}/14`);
 
   const auth = await startFakeAuth(accessCookie);
+  const razorpay = await startFakeRazorpay(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET);
   const mainPort = await freePort();
   const limitedPort = await freePort();
   const shared = {
@@ -60,6 +67,13 @@ async function main(): Promise<number> {
     AUTH_REFRESH_COOKIE: REFRESH_COOKIE,
     BASE_PATH: "mretail",
     TRUST_PROXY: "0",
+    API_DOCS: "true",
+    BILLING_ENFORCED: "true",
+    PLATFORM_ADMIN_USER_IDS: ADMIN_USER_ID,
+    RAZORPAY_KEY_ID,
+    RAZORPAY_KEY_SECRET,
+    RAZORPAY_WEBHOOK_SECRET,
+    RAZORPAY_API_BASE: `${razorpay.url}/v1`,
   };
   step(`starting API on ${mainPort} and rate-limited API on ${limitedPort}`);
   startApi("api-main", {
@@ -92,13 +106,18 @@ async function main(): Promise<number> {
       LIMITED_API_URL: `http://127.0.0.1:${limitedPort}/mretail/api`,
       AUTH_ACCESS_COOKIE: accessCookie,
       FAKE_AUTH_URL: auth.url,
+      FAKE_RAZORPAY_URL: razorpay.url,
       TEST_DATABASE_URL: testDatabaseUrl,
+      ADMIN_USER_ID,
+      RAZORPAY_KEY_SECRET,
+      RAZORPAY_WEBHOOK_SECRET,
     },
     true,
   );
 
   stopChildren();
   await auth.close();
+  await razorpay.close();
   if (code !== 0) console.log(`\nAPI logs: ${join(outDir, "api-main.log")} and ${join(outDir, "api-limited.log")}`);
   return code;
 }

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="api-base" content="__BASE__">
+  <meta name="signin-url" content="__SIGNIN__">
+  <title>mRetail admin</title>
+  <link rel="stylesheet" href="__BASE__/admin/console/console.css">
+  <script src="__BASE__/admin/console/console.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>mRetail admin</h1>
+    <span id="who"></span>
+    <span id="version"></span>
+  </header>
+  <nav id="tabs" hidden>
+    <a href="#settings">Settings</a>
+    <a href="#offers">Offers</a>
+    <a href="#companies">Companies</a>
+    <a href="#orders">Orders</a>
+  </nav>
+  <div id="session" hidden></div>
+  <div id="gate" hidden></div>
+  <main id="app" hidden>
+    <section id="tab-settings" hidden></section>
+    <section id="tab-offers" hidden></section>
+    <section id="tab-companies" hidden></section>
+    <section id="tab-orders" hidden></section>
+  </main>
+</body>
+</html>

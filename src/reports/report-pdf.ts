@@ -26,7 +26,7 @@ type Doc = InstanceType<typeof PDFDocument>;
 type Weight = "regular" | "bold";
 type Script = "latin" | "devanagari";
 type Run = { script: Script; text: string };
-type TextStyle = { size: number; weight?: Weight; color?: string; width: number; align?: "left" | "right" };
+export type TextStyle = { size: number; weight?: Weight; color?: string; width: number; align?: "left" | "right" };
 
 // Noto Sans has no Devanagari and Noto Sans Devanagari has no Latin letters, so text is drawn in runs per script.
 const fontDir = join(__dirname, "..", "..", "assets", "fonts");
@@ -71,7 +71,7 @@ export function pdfReport(report: ReportDocument): Promise<Buffer> {
   });
 }
 
-function registerFonts(doc: Doc): void {
+export function registerFonts(doc: Doc): void {
   fonts ??= Object.fromEntries(
     Object.entries(fontFiles).flatMap(([script, files]) =>
       Object.entries(files).map(([weight, file]) => [`${script}-${weight}`, readFileSync(join(fontDir, file))]),
@@ -235,7 +235,7 @@ function line(doc: Doc, text: string, y: number, style: TextStyle): number {
   return y + style.size * 1.45;
 }
 
-function write(doc: Doc, text: string, x: number, y: number, style: TextStyle): void {
+export function write(doc: Doc, text: string, x: number, y: number, style: TextStyle): void {
   const weight = style.weight ?? "regular";
   doc.fontSize(style.size).fillColor(style.color ?? INK);
   const runs = fit(doc, runsOf(text), weight, style.width);

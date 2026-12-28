@@ -1,5 +1,6 @@
 import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Req, Res } from "@nestjs/common";
 import type { IncomingMessage } from "node:http";
+import { BypassSubscription } from "../billing/subscription.guard";
 import type { AuthUser } from "../rate-limit/document-post.decorator";
 import { CompanyService } from "./company.service";
 import { LOGO_MAX_BYTES } from "./logo-image";
@@ -30,6 +31,7 @@ export class CompanyController {
   }
 
   @Patch(":companyId")
+  @BypassSubscription()
   update(
     @Req() request: { user: AuthUser },
     @Param("companyId") companyId: string,

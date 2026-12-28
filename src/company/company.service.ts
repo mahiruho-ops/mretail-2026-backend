@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { PoolClient } from "pg";
+import { billingOf, startTrial, type CompanyBilling, type Queryable } from "../billing/billing-store";
 import { knownFields } from "../common/body";
 import { shopToday } from "../common/dates";
 import { assertGstinState, gstinValue } from "../common/gst";
@@ -36,6 +37,7 @@ export type Company = {
   hasLogo: boolean;
   logoUpdatedAt: string | null;
   updatedAt: string;
+  billing: CompanyBilling;
 };
 
 export type CompanyLogo = { data: Buffer; mime: string; etag: string };
@@ -73,7 +75,7 @@ export class CompanyService {
 
   async list(userId: string): Promise<Company[]> {
     const result = await this.database.pool.query<CompanyRow>(`${companySelect} WHERE m.user_id = $1 ORDER BY c.legal_name, c.id`, [userId]);
-    return result.rows.map(toCompany);
+    return withBilling(this.database.pool, result.rows);
   }
 
   async get(userId: string, companyId: string): Promise<Company> {
@@ -120,8 +122,10 @@ export class CompanyService {
         "INSERT INTO customers (company_id, name, is_cash) VALUES ($1, 'Cash', true)",
         [companyId],
       );
+      await startTrial(client, userId, companyId);
+      const [company] = await withBilling(client, [{ ...inserted.rows[0], logo_updated_at: null, role: "owner" }]);
       await client.query("COMMIT");
-      return toCompany({ ...inserted.rows[0], logo_updated_at: null, role: "owner" });
+      return company;
     } catch (error) {
       await client.query("ROLLBACK");
       throw mapCompanyError(error);
@@ -211,8 +215,13 @@ export class CompanyService {
 
   private async read(userId: string, companyId: string): Promise<Company> {
     const result = await this.database.pool.query<CompanyRow>(`${companySelect} WHERE c.id = $1 AND m.user_id = $2`, [companyId, userId]);
-    return toCompany(result.rows[0]);
+    return (await withBilling(this.database.pool, result.rows))[0];
   }
+}
+
+async function withBilling(db: Queryable, rows: CompanyRow[]): Promise<Company[]> {
+  const billing = await billingOf(db, rows.map((row) => row.id));
+  return rows.map((row) => toCompany(row, billing.get(row.id)!));
 }
 
 // Turning on the service series puts its prefix into use, so it must not already belong to another document type.
@@ -228,7 +237,7 @@ async function assertServicePrefixFree(client: PoolClient, companyId: string): P
   }
 }
 
-function toCompany(row: CompanyRow): Company {
+function toCompany(row: CompanyRow, billing: CompanyBilling): Company {
   return {
     id: row.id,
     role: row.role,
@@ -244,6 +253,7 @@ function toCompany(row: CompanyRow): Company {
     hasLogo: row.logo_updated_at !== null,
     logoUpdatedAt: row.logo_updated_at?.toISOString() ?? null,
     updatedAt: row.updated_at.toISOString(),
+    billing,
   };
 }
 
