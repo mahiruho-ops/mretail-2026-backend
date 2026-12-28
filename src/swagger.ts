@@ -941,6 +941,23 @@ responses["POST /companies/{companyId}/billing/checkout"] = {
 };
 responses["POST /companies/{companyId}/billing/verify"] = orderAndBilling;
 responses["POST /webhooks/razorpay"] = out({ received: bool, duplicate: bool });
+responses["GET /public/pricing"] = out({
+  currency: choice(["INR"]),
+  trialEnabled: bool,
+  trialDays: num,
+  plans: list(
+    out({
+      code: str,
+      name: str,
+      description: str,
+      isDefault: bool,
+      amountPaise: { type: "integer", description: "Price before GST, in paise" },
+      taxPercent: num,
+      intervalUnit: choice(["day", "month", "year"]),
+      intervalCount: num,
+    }),
+  ),
+});
 responses["GET /admin/billing/settings"] = settingsOut;
 responses["PATCH /admin/billing/settings"] = settingsOut;
 responses["GET /admin/billing/offers"] = list(offerOut);
@@ -971,6 +988,8 @@ const notes: Record<string, string> = {
   "GET /companies/{companyId}/billing/orders/{orderId}/invoice.pdf": "Any member. The GST tax invoice of a paid order; 404 for a free order, which has no invoice.",
   "POST /webhooks/razorpay":
     "Called by Razorpay, not the client. Needs the X-Razorpay-Signature of the raw body. Handles payment.captured and order.paid (activate when the amount matches), payment.failed (noted; the order stays payable) and refund.processed (order marked refunded; the period is left alone). Repeated event ids are ignored.",
+  "GET /public/pricing":
+    "No sign-in. For the landing site: the trial settings and every active plan with its current price, in sort order. Any origin may read it (CORS *, no cookies); cached for 5 minutes. No offers or coupons.",
   "PATCH /admin/billing/settings": "Platform admin only.",
   "POST /admin/billing/companies/{companyId}/activate":
     "Platform admin only. Send amountPaidPaise (GST-inclusive, gets an MRB invoice) or waivePayment true (complimentary, no invoice). The period starts when the current one ends.",
@@ -1301,7 +1320,7 @@ function describe(document: OpenAPIObject, prefix: string): void {
       }
       const note = notes[`${method.toUpperCase()} ${route}`];
       if (note) operation.description = note;
-      if (route === "/health" || route === "/webhooks/razorpay") {
+      if (route === "/health" || route === "/webhooks/razorpay" || route === "/public/pricing") {
         operation.security = [];
       } else {
         operation.security = [{ session: [] }];
@@ -1355,6 +1374,7 @@ function tagOf(route: string): string {
   if (parts[0] === "companies") return "companies";
   if (parts[0] === "admin") return "admin billing";
   if (parts[0] === "webhooks") return "webhooks";
+  if (parts[0] === "public") return "public";
   return "session";
 }
 

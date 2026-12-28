@@ -55,6 +55,7 @@ import { AdminConsoleController } from "./admin/admin-console.controller";
 import { PlatformAdminGuard } from "./admin/platform-admin.guard";
 import { BillingController, WebhookController } from "./billing/billing.controller";
 import { BillingService } from "./billing/billing.service";
+import { PublicPricingController } from "./billing/public-pricing.controller";
 import { RazorpayClient } from "./billing/razorpay.client";
 import { SubscriptionGuard } from "./billing/subscription.guard";
 
@@ -91,6 +92,7 @@ import { SubscriptionGuard } from "./billing/subscription.guard";
     WebhookController,
     AdminBillingController,
     AdminConsoleController,
+    PublicPricingController,
   ],
   providers: [
     Database,
